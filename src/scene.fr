@@ -1,0 +1,580 @@
+//! Scene description, asset handles, PBR materials, dynamic lights, and draw submissions.
+
+use anim3d::{Aabb, Camera3d};
+use math::{Mat4, Vec3};
+
+/// Opaque handle to a GPU-uploaded rigid 3D mesh (`anim3d::Vertex3d`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct MeshHandle(pub u32);
+
+/// Opaque handle to a GPU-uploaded skeletal-skinned 3D mesh (`anim3d::SkinnedVertex3d`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SkinnedMeshHandle(pub u32);
+
+/// Opaque handle to a GPU-uploaded PBR material ([`Material3d`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct MaterialHandle(pub u32);
+
+/// Opaque handle to a GPU-uploaded 2D texture with mipmaps.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TextureHandle(pub u32);
+
+/// Metallic-roughness PBR material descriptor.
+///
+/// Optional texture handles default automatically to built-in 1×1 fallback textures:
+/// - `albedo_tex`: opaque white `(255, 255, 255, 255)`
+/// - `normal_tex`: flat tangent-space normal `(128, 128, 255, 255)`
+/// - `mr_tex`: white `(255, 255, 255, 255)` (glTF ORM convention: red = baked AO, green =
+///   roughness, blue = metallic)
+#[derive(Clone, Debug, PartialEq)]
+pub struct Material3d {
+    /// Linear RGBA base color factor multiplied with `albedo_tex`, vertex color, and instance
+    /// tint.
+    pub base_color: [f32; 4],
+    /// Metallic factor in `[0.0, 1.0]` multiplied with the blue channel of `mr_tex`.
+    pub metallic: f32,
+    /// Perceptual roughness factor in `[0.045, 1.0]` multiplied with the green channel of
+    /// `mr_tex`.
+    pub roughness: f32,
+    /// Linear HDR emissive RGB radiance added to the shaded surface (values above
+    /// [`Scene3d::bloom_threshold`] trigger selective bloom).
+    pub emissive: [f32; 3],
+    /// Strength multiplier for tangent-space normal maps (default `1.0`).
+    pub normal_scale: f32,
+    /// Alpha-cutout discard threshold in `[0.0, 1.0]` (default `0.0` = opaque, no discard).
+    ///
+    /// When `> 0.0` (e.g. `0.45` for grass, fern, and broad-leaf foliage cards), fragments whose
+    /// combined alpha falls below `alpha_cutoff` are discarded in both the PBR forward pass and
+    /// the directional shadow map pass.
+    pub alpha_cutoff: f32,
+    /// Disables back-face culling when `true` (default `false`), flipping normals on back faces
+    /// for proper two-sided foliage illumination.
+    pub double_sided: bool,
+    /// Optional base color (albedo) texture handle.
+    pub albedo_tex: Option<TextureHandle>,
+    /// Optional tangent-space normal map texture handle.
+    pub normal_tex: Option<TextureHandle>,
+    /// Optional occlusion-roughness-metallic texture handle (glTF convention: R = baked AO,
+    /// G = roughness, B = metallic).
+    pub mr_tex: Option<TextureHandle>,
+}
+
+impl Default for Material3d {
+    fn default() -> Material3d {
+        Material3d {
+            base_color: [1.0, 1.0, 1.0, 1.0],
+            metallic: 0.0,
+            roughness: 0.5,
+            emissive: [0.0, 0.0, 0.0],
+            normal_scale: 1.0,
+            alpha_cutoff: 0.0,
+            double_sided: false,
+            albedo_tex: None,
+            normal_tex: None,
+            mr_tex: None,
+        }
+    }
+}
+
+impl Material3d {
+    /// Creates a non-metallic matte material with the given linear RGB color and roughness `0.78`.
+    pub fn matte(rgb: [f32; 3]) -> Material3d {
+        Material3d {
+            base_color: [rgb[0], rgb[1], rgb[2], 1.0],
+            metallic: 0.0,
+            roughness: 0.78,
+            ..Material3d::default()
+        }
+    }
+
+    /// Creates a metallic hard-surface material with the given linear RGB tint and `roughness`.
+    pub fn metal(rgb: [f32; 3], roughness: f32) -> Material3d {
+        Material3d {
+            base_color: [rgb[0], rgb[1], rgb[2], 1.0],
+            metallic: 0.9,
+            roughness: roughness.clamp(0.05, 1.0),
+            ..Material3d::default()
+        }
+    }
+
+    /// Creates an emissive glowing material (`emissive = rgb * strength`) that triggers HDR bloom.
+    pub fn emissive(rgb: [f32; 3], strength: f32) -> Material3d {
+        Material3d {
+            base_color: [rgb[0], rgb[1], rgb[2], 1.0],
+            metallic: 0.1,
+            roughness: 0.35,
+            emissive: [rgb[0] * strength, rgb[1] * strength, rgb[2] * strength],
+            ..Material3d::default()
+        }
+    }
+
+    /// Sets the alpha-cutout discard threshold (e.g. `0.45` for foliage cards).
+    pub fn with_alpha_cutoff(mut self, cutoff: f32) -> Material3d {
+        self.alpha_cutoff = cutoff.clamp(0.0, 1.0);
+        self
+    }
+
+    /// Enables or disables back-face culling for thin or two-sided geometry such as foliage cards.
+    pub fn with_double_sided(mut self, double_sided: bool) -> Material3d {
+        self.double_sided = double_sided;
+        self
+    }
+}
+
+/// Geometry and cone shape of a dynamic [`Light3d`].
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum LightKind {
+    /// Omnidirectional point light radiating equally in all directions.
+    Point,
+    /// Directional spotlight cone (e.g., turret searchlight or beacon).
+    Spot {
+        /// World-space unit direction the spotlight points toward.
+        direction: Vec3,
+        /// Inner cone half-angle in radians (full intensity inside this cone).
+        inner_cone_rad: f32,
+        /// Outer cone half-angle in radians (attenuates smoothly to zero at this angle).
+        outer_cone_rad: f32,
+    },
+}
+
+/// Dynamic 3D point or spot light evaluated in the PBR forward pass (up to 32 per frame).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Light3d {
+    /// World-space light position.
+    pub position: Vec3,
+    /// Linear RGB light color.
+    pub color: [f32; 3],
+    /// Radiant intensity multiplier.
+    pub intensity: f32,
+    /// Maximum effective illumination radius in world units.
+    pub range: f32,
+    /// Point or spotlight cone configuration.
+    pub kind: LightKind,
+}
+
+impl Light3d {
+    /// Creates an omnidirectional point light.
+    pub fn point(position: Vec3, color: [f32; 3], intensity: f32, range: f32) -> Light3d {
+        Light3d {
+            position,
+            color,
+            intensity,
+            range: range.max(0.1),
+            kind: LightKind::Point,
+        }
+    }
+
+    /// Creates a spotlight with smooth inner/outer cone attenuation.
+    pub fn spot(
+        position: Vec3,
+        direction: Vec3,
+        color: [f32; 3],
+        intensity: f32,
+        range: f32,
+        inner_cone_rad: f32,
+        outer_cone_rad: f32,
+    ) -> Light3d {
+        let inner = inner_cone_rad.clamp(0.0, std::f32::consts::FRAC_PI_2 - 0.01);
+        let outer = outer_cone_rad.clamp(inner + 0.005, std::f32::consts::FRAC_PI_2);
+        Light3d {
+            position,
+            color,
+            intensity,
+            range: range.max(0.1),
+            kind: LightKind::Spot {
+                direction: direction.try_normalize().unwrap_or(Vec3::NEG_Y),
+                inner_cone_rad: inner,
+                outer_cone_rad: outer,
+            },
+        }
+    }
+}
+
+/// A single static rigid mesh instance submitted for hardware-instanced rendering.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Instance3d {
+    /// Uploaded rigid mesh handle.
+    pub mesh: MeshHandle,
+    /// Uploaded PBR material handle.
+    pub material: MaterialHandle,
+    /// Model-to-world transform matrix.
+    pub transform: Mat4,
+    /// Per-instance linear RGBA tint multiplier (default `[1, 1, 1, 1]`).
+    pub color: [f32; 4],
+    /// Per-instance additive HDR emissive `[r, g, b, intensity]` (default `[0, 0, 0, 1]`).
+    pub emissive: [f32; 4],
+    /// Whether this instance renders into the directional shadow map (default `true`).
+    pub cast_shadow: bool,
+}
+
+impl Instance3d {
+    /// Creates a rigid instance with neutral white tint, zero extra emissive, and shadows enabled.
+    pub fn new(mesh: MeshHandle, material: MaterialHandle, transform: Mat4) -> Instance3d {
+        Instance3d {
+            mesh,
+            material,
+            transform,
+            color: [1.0, 1.0, 1.0, 1.0],
+            emissive: [0.0, 0.0, 0.0, 1.0],
+            cast_shadow: true,
+        }
+    }
+
+    /// Sets the per-instance RGBA color tint multiplier.
+    pub fn with_color(mut self, color: [f32; 4]) -> Instance3d {
+        self.color = color;
+        self
+    }
+
+    /// Sets per-instance additive HDR emissive radiance `[r, g, b, intensity]`.
+    pub fn with_emissive(mut self, emissive: [f32; 4]) -> Instance3d {
+        self.emissive = emissive;
+        self
+    }
+
+    /// Enables or disables shadow casting for this instance.
+    pub fn with_cast_shadow(mut self, cast_shadow: bool) -> Instance3d {
+        self.cast_shadow = cast_shadow;
+        self
+    }
+}
+
+/// A skeletal-skinned draw call with up to 64 bone skinning matrices (`world_joint *
+/// inverse_bind`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SkinnedDraw3d {
+    /// Uploaded skinned mesh handle.
+    pub mesh: SkinnedMeshHandle,
+    /// Uploaded PBR material handle.
+    pub material: MaterialHandle,
+    /// Root model-to-world transform matrix.
+    pub transform: Mat4,
+    /// Per-draw linear RGBA tint multiplier (default `[1, 1, 1, 1]`).
+    pub color: [f32; 4],
+    /// Per-draw additive HDR emissive `[r, g, b, intensity]` (default `[0, 0, 0, 1]`).
+    pub emissive: [f32; 4],
+    /// Joint skinning palette (`world_joint * inverse_bind`); missing joints default to identity.
+    pub bone_matrices: Vec<Mat4>,
+    /// Whether this skinned mesh casts directional shadows (default `true`).
+    pub cast_shadow: bool,
+}
+
+impl SkinnedDraw3d {
+    /// Creates a skinned draw call with neutral tint, zero extra emissive, and shadows enabled.
+    pub fn new(
+        mesh: SkinnedMeshHandle,
+        material: MaterialHandle,
+        transform: Mat4,
+        bone_matrices: Vec<Mat4>,
+    ) -> SkinnedDraw3d {
+        SkinnedDraw3d {
+            mesh,
+            material,
+            transform,
+            color: [1.0, 1.0, 1.0, 1.0],
+            emissive: [0.0, 0.0, 0.0, 1.0],
+            bone_matrices,
+            cast_shadow: true,
+        }
+    }
+
+    /// Sets the per-draw RGBA color tint multiplier.
+    pub fn with_color(mut self, color: [f32; 4]) -> SkinnedDraw3d {
+        self.color = color;
+        self
+    }
+
+    /// Sets per-draw additive HDR emissive radiance `[r, g, b, intensity]`.
+    pub fn with_emissive(mut self, emissive: [f32; 4]) -> SkinnedDraw3d {
+        self.emissive = emissive;
+        self
+    }
+
+    /// Enables or disables shadow casting for this skinned draw call.
+    pub fn with_cast_shadow(mut self, cast_shadow: bool) -> SkinnedDraw3d {
+        self.cast_shadow = cast_shadow;
+        self
+    }
+}
+
+/// Complete per-frame 3D scene submission consumed by [`crate::Render3d::render`].
+#[derive(Clone, Debug)]
+pub struct Scene3d {
+    /// Active 3D view/projection camera.
+    pub camera: Camera3d,
+    /// Unit world-space direction **toward** the directional sun/moon light source.
+    pub sun_dir: Vec3,
+    /// Linear RGB color of the directional sun/moon light.
+    pub sun_color: [f32; 3],
+    /// Radiant intensity of the directional sun/moon light.
+    pub sun_intensity: f32,
+    /// Upper-hemisphere (sky) ambient irradiance in linear RGB.
+    pub sky_ambient: [f32; 3],
+    /// Lower-hemisphere (ground bounce) ambient irradiance in linear RGB.
+    pub ground_ambient: [f32; 3],
+    /// Linear RGB atmospheric fog color.
+    pub fog_color: [f32; 3],
+    /// Exponential distance fog density (`0.0` disables fog).
+    pub fog_density: f32,
+    /// Vertical height falloff rate for atmospheric fog (`0.0` = uniform distance fog).
+    pub fog_height_falloff: f32,
+    /// Half-extent in world units of the directional shadow frustum centered on `camera.target`.
+    pub shadow_radius: f32,
+    /// Receiver-space depth bias applied when sampling the directional shadow map.
+    pub shadow_bias: f32,
+    /// World-space normal offset applied to shadow lookup coordinates to prevent acne.
+    pub shadow_normal_bias: f32,
+    /// Strength of the depth-based screen-space ambient occlusion (SSAO) contact-darkening pass
+    /// in `[0.0, 1.0]` (default `0.65`; set `0.0` to disable).
+    pub ao_strength: f32,
+    /// HDR luminance threshold above which pixels contribute to bloom (default `1.35`).
+    pub bloom_threshold: f32,
+    /// Multiplicative strength of the blurred HDR bloom overlay (default `0.32`; `0.0` disables
+    /// bloom).
+    pub bloom_intensity: f32,
+    /// Exposure multiplier applied prior to ACES filmic tonemapping.
+    pub exposure: f32,
+    /// Linear HDR background clear color for the 3D viewport.
+    pub clear_color: [f32; 3],
+    /// Dynamic 3D point and spot lights (up to 32 active per frame).
+    pub lights: Vec<Light3d>,
+    /// Rigid static mesh instances (batched automatically by `(mesh, material)`).
+    pub instances: Vec<Instance3d>,
+    /// Skeletal-skinned mesh draw calls.
+    pub skinned: Vec<SkinnedDraw3d>,
+}
+
+impl Scene3d {
+    /// Creates a new scene with high-contrast warm sunlight, cool shadow-side hemisphere fill,
+    /// grounded SSAO (`0.65`), and selective HDR bloom (`threshold = 1.35`, `intensity = 0.32`).
+    pub fn new(camera: Camera3d) -> Scene3d {
+        Scene3d {
+            camera,
+            sun_dir: Vec3::new(0.45, 0.82, 0.35).normalize(),
+            sun_color: [1.0, 0.95, 0.84],
+            sun_intensity: 3.4,
+            sky_ambient: [0.14, 0.23, 0.38],
+            ground_ambient: [0.11, 0.09, 0.07],
+            fog_color: [0.06, 0.09, 0.14],
+            fog_density: 0.004,
+            fog_height_falloff: 0.10,
+            shadow_radius: 26.0,
+            shadow_bias: 0.0007,
+            shadow_normal_bias: 0.025,
+            ao_strength: 0.65,
+            bloom_threshold: 1.35,
+            bloom_intensity: 0.32,
+            exposure: 1.05,
+            clear_color: [0.04, 0.06, 0.11],
+            lights: Vec::new(),
+            instances: Vec::new(),
+            skinned: Vec::new(),
+        }
+    }
+
+    /// Clears all per-frame lights, static instances, and skinned draw calls without freeing
+    /// capacity.
+    pub fn clear_draws(&mut self) {
+        self.lights.clear();
+        self.instances.clear();
+        self.skinned.clear();
+    }
+
+    /// Appends a static rigid mesh instance.
+    #[inline]
+    pub fn add_instance(&mut self, inst: Instance3d) {
+        self.instances.push(inst);
+    }
+
+    /// Appends a skeletal-skinned draw call.
+    #[inline]
+    pub fn add_skinned(&mut self, draw: SkinnedDraw3d) {
+        self.skinned.push(draw);
+    }
+
+    /// Appends a dynamic point or spot light.
+    #[inline]
+    pub fn add_light(&mut self, light: Light3d) {
+        self.lights.push(light);
+    }
+
+    /// Appends every rigid mesh part of a [`LoadedGltf`] asset transformed by `root_transform`.
+    pub fn add_loaded_gltf(&mut self, asset: &LoadedGltf, root_transform: Mat4) {
+        asset.push_instances(root_transform, &mut self.instances);
+    }
+}
+
+/// A single rigid mesh primitive uploaded from a glTF document.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoadedGltfPart {
+    /// Optional source node/mesh name.
+    pub name: Option<String>,
+    /// Uploaded rigid mesh handle.
+    pub mesh: MeshHandle,
+    /// Uploaded PBR material handle.
+    pub material: MaterialHandle,
+    /// Node world transform baked from the glTF hierarchy.
+    pub node_transform: Mat4,
+}
+
+/// A single skeletal-skinned mesh primitive uploaded from a glTF document.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoadedGltfSkinnedPart {
+    /// Optional source node/mesh name.
+    pub name: Option<String>,
+    /// Uploaded skinned mesh handle.
+    pub mesh: SkinnedMeshHandle,
+    /// Uploaded PBR material handle.
+    pub material: MaterialHandle,
+    /// Node world transform baked from the glTF hierarchy.
+    pub node_transform: Mat4,
+    /// Index into the source `gltf::GltfDocument::skins` array.
+    pub skin_index: usize,
+}
+
+/// Collection of GPU handles produced by [`crate::Render3d::upload_gltf_doc`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LoadedGltf {
+    /// Uploaded texture handles in glTF image index order.
+    pub textures: Vec<TextureHandle>,
+    /// Uploaded material handles in glTF material index order.
+    pub materials: Vec<MaterialHandle>,
+    /// Uploaded rigid mesh primitives with their node hierarchy transforms.
+    pub meshes: Vec<LoadedGltfPart>,
+    /// Uploaded skeletal-skinned mesh primitives with their node transforms and skin indices.
+    pub skinned_meshes: Vec<LoadedGltfSkinnedPart>,
+    /// Aggregate axis-aligned bounding box of all uploaded geometry in document space.
+    pub aabb: Aabb,
+}
+
+impl LoadedGltf {
+    /// Emits [`Instance3d`] entries for all rigid parts in this glTF asset positioned at
+    /// `root_transform`.
+    pub fn push_instances(&self, root_transform: Mat4, out: &mut Vec<Instance3d>) {
+        out.reserve(self.meshes.len());
+        for part in self.meshes.iter() {
+            out.push(Instance3d::new(
+                part.mesh,
+                part.material,
+                root_transform * part.node_transform,
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use anim3d::Camera3d;
+    use math::Vec3;
+
+    use super::{Light3d, LightKind, Material3d, Scene3d};
+
+    #[test]
+    fn scene_defaults_match_high_contrast_ssao_and_selective_bloom() {
+        let scene = Scene3d::new(Camera3d::tactical_perspective(Vec3::ZERO, 20.0));
+        assert!((scene.ao_strength - 0.65).abs() < 1e-6);
+        assert!((scene.bloom_threshold - 1.35).abs() < 1e-6);
+        assert!((scene.bloom_intensity - 0.32).abs() < 1e-6);
+        assert!(scene.shadow_bias > 0.0 && scene.shadow_bias < 0.002);
+        assert!(scene.shadow_normal_bias > 0.0 && scene.shadow_normal_bias < 0.05);
+    }
+
+    #[test]
+    fn material_alpha_cutoff_and_double_sided_builders() {
+        let foliage = Material3d::matte([0.22, 0.48, 0.18])
+            .with_alpha_cutoff(0.45)
+            .with_double_sided(true);
+        assert!((foliage.alpha_cutoff - 0.45).abs() < 1e-6);
+        assert!(foliage.double_sided);
+
+        let clamped = Material3d::default().with_alpha_cutoff(2.5);
+        assert!((clamped.alpha_cutoff - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn spot_light_normalizes_direction_and_clamps_cones() {
+        let spot = Light3d::spot(
+            Vec3::new(0.0, 4.0, 0.0),
+            Vec3::new(0.0, -3.0, -4.0),
+            [1.0, 0.9, 0.7],
+            12.0,
+            20.0,
+            0.35,
+            0.20,
+        );
+        match spot.kind {
+            LightKind::Spot {
+                direction,
+                inner_cone_rad,
+                outer_cone_rad,
+            } => {
+                assert!((direction.length() - 1.0).abs() < 1e-5);
+                assert!(outer_cone_rad > inner_cone_rad);
+            }
+            LightKind::Point => panic!("expected spotlight"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod benches {
+    use std::bench::{Bencher, black_box};
+
+    use anim3d::Camera3d;
+    use math::{Mat4, Vec3};
+
+    use super::{
+        Instance3d, Light3d, LoadedGltf, LoadedGltfPart, MaterialHandle, MeshHandle, Scene3d,
+    };
+
+    #[bench]
+    fn bench_scene_submit_1024_instances(b: &mut Bencher) {
+        let cam = Camera3d::tactical_perspective(Vec3::ZERO, 28.0);
+        let mut scene = Scene3d::new(cam);
+        b.iter(|| {
+            scene.clear_draws();
+            for i in 0..1024u32 {
+                let gx = (i % 32) as f32 * 2.0 - 32.0;
+                let gz = (i / 32) as f32 * 2.0 - 32.0;
+                scene.add_instance(Instance3d::new(
+                    MeshHandle(i % 8),
+                    MaterialHandle(i % 12),
+                    Mat4::from_translation(Vec3::new(gx, 0.0, gz)),
+                ));
+            }
+            for k in 0..16u32 {
+                scene.add_light(Light3d::point(
+                    Vec3::new(k as f32 * 3.0 - 24.0, 2.5, 0.0),
+                    [0.2, 0.85, 1.0],
+                    14.0,
+                    9.0,
+                ));
+            }
+            black_box(scene.instances.len() + scene.lights.len())
+        });
+    }
+
+    #[bench]
+    fn bench_loaded_gltf_push_256_instances(b: &mut Bencher) {
+        let asset = LoadedGltf {
+            meshes: (0..4u32)
+                .map(|i| LoadedGltfPart {
+                    name: None,
+                    mesh: MeshHandle(i),
+                    material: MaterialHandle(i % 2),
+                    node_transform: Mat4::from_translation(Vec3::new(0.0, i as f32 * 0.5, 0.0)),
+                })
+                .collect(),
+            ..LoadedGltf::default()
+        };
+        let mut out = Vec::with_capacity(256);
+        b.iter(|| {
+            out.clear();
+            for i in 0..64u32 {
+                let xf = Mat4::from_translation(Vec3::new(i as f32 * 2.0, 0.0, 0.0));
+                asset.push_instances(black_box(xf), &mut out);
+            }
+            black_box(out.len())
+        });
+    }
+}

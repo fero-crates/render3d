@@ -1,0 +1,2289 @@
+//! Multi-pass AAA PBR 3D renderer: 4096×4096 directional shadow map with alpha-cutout support,
+//! instanced & skinned HDR forward PBR, 8-direction HBAO depth contact occlusion, separable
+//! quarter-res selective bloom, and ACES filmic tonemapping.
+
+use anim3d::{Aabb, MeshData, SkinnedMeshData, SkinnedVertex3d, Vertex3d};
+use gltf::{AlphaMode, GltfDocument, PrimitiveMode};
+use gpu::{
+    AddressMode, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout,
+    BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingResource, BindingType, Buffer,
+    BufferBindingType, BufferDescriptor, BufferInitDescriptor, BufferUsages, Color,
+    ColorTargetState, CommandEncoder, CompareFunction, DepthStencilState, Device, Extent3d, Face,
+    FilterMode, FragmentState, FrontFace, GpuError, GpuResult, IndexFormat, LoadOp,
+    MultisampleState, PipelineLayoutDescriptor, PrimitiveState, PrimitiveTopology, Queue,
+    RenderPassColorAttachment, RenderPassDepthStencilAttachment, RenderPassDescriptor,
+    RenderPipeline, RenderPipelineDescriptor, Sampler, SamplerBindingType, SamplerDescriptor,
+    ShaderModuleDescriptor, ShaderSource, ShaderStages, StencilState, StoreOp, Texture,
+    TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType, TextureUsages,
+    TextureView, TextureViewDescriptor, TextureViewDimension, VertexAttribute, VertexBufferLayout,
+    VertexFormat, VertexState, VertexStepMode,
+};
+use math::{Mat4, Vec3, Vec4};
+
+use crate::scene::{
+    LightKind, LoadedGltf, LoadedGltfPart, LoadedGltfSkinnedPart, Material3d, MaterialHandle,
+    MeshHandle, Scene3d, SkinnedMeshHandle, TextureHandle,
+};
+
+/// Resolution (width and height in texels) of the directional shadow map.
+pub const SHADOW_MAP_SIZE: u32 = 4096;
+
+/// Maximum number of dynamic point/spot lights evaluated per frame.
+pub const MAX_LIGHTS: usize = 32;
+
+/// Maximum number of skeleton joints supported per skinned draw call.
+pub const MAX_BONES: usize = 64;
+
+const SKINNED_UNIFORM_STRIDE: u64 = 4352; // 4192 bytes rounded up to 256-byte CBV alignment
+const POST_UNIFORM_STRIDE: u64 = 256;
+
+const PBR_WGSL: &str = include_str("shaders/pbr.wgsl");
+const POST3D_WGSL: &str = include_str("shaders/post3d.wgsl");
+
+// ---------------------------------------------------------------------------
+// GPU Uniform & Instance Layouts
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct GpuLight {
+    pos_range: [f32; 4],
+    color_intensity: [f32; 4],
+    dir_inner: [f32; 4],
+    params: [f32; 4],
+}
+
+impl Default for GpuLight {
+    fn default() -> GpuLight {
+        GpuLight {
+            pos_range: [0.0; 4],
+            color_intensity: [0.0; 4],
+            dir_inner: [0.0, -1.0, 0.0, 0.0],
+            params: [0.0; 4],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct FrameUniform {
+    view_proj: [f32; 16],
+    light_view_proj: [f32; 16],
+    camera_pos: [f32; 4],
+    sun_dir_intensity: [f32; 4],
+    sun_color_bias: [f32; 4],
+    sky_ambient_nbias: [f32; 4],
+    ground_ambient_fog: [f32; 4],
+    fog_color_height: [f32; 4],
+    light_counts: [u32; 4],
+    lights: [GpuLight; MAX_LIGHTS],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct MaterialUniform {
+    base_color: [f32; 4],
+    emissive_metallic: [f32; 4],
+    roughness_nscale: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct SkinnedUniform {
+    model: [f32; 16],
+    tint: [f32; 4],
+    emissive: [f32; 4],
+    bones: [[f32; 16]; MAX_BONES],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct InstanceRaw {
+    model_c0: [f32; 4],
+    model_c1: [f32; 4],
+    model_c2: [f32; 4],
+    model_c3: [f32; 4],
+    color: [f32; 4],
+    emissive: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct PostUniform {
+    texel_dir: [f32; 4],
+    tone_params: [f32; 4],
+    ao_params: [f32; 4],
+    inv_proj: [f32; 16],
+}
+
+fn struct_as_bytes<T>(value: &T) -> &[u8] {
+    let ptr = (value as *const T) as *const u8;
+    let len = std::mem::size_of::<T>();
+    unsafe { std::slice::from_raw_parts(ptr, len) }
+}
+
+fn slice_as_bytes<T>(slice: &[T]) -> &[u8] {
+    let ptr = slice.as_ptr() as *const u8;
+    let len = slice.len() * std::mem::size_of::<T>();
+    unsafe { std::slice::from_raw_parts(ptr, len) }
+}
+
+fn mip_level_count(width: u32, height: u32) -> u32 {
+    let mut dim = width.max(height).max(1);
+    let mut levels = 1u32;
+    while dim > 1 {
+        dim /= 2;
+        levels += 1;
+    }
+    levels
+}
+
+fn is_srgb_format(format: TextureFormat) -> bool {
+    matches!(
+        format,
+        TextureFormat::Rgba8UnormSrgb | TextureFormat::Bgra8UnormSrgb
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Internal GPU Asset Storage
+// ---------------------------------------------------------------------------
+
+struct GpuMesh {
+    vertex_buf: Buffer,
+    index_buf: Buffer,
+    index_count: u32,
+}
+
+struct GpuSkinnedMesh {
+    vertex_buf: Buffer,
+    index_buf: Buffer,
+    index_count: u32,
+}
+
+struct GpuTexture {
+    _texture: Texture,
+    view: TextureView,
+}
+
+struct GpuMaterial {
+    _uniform_buf: Buffer,
+    bind_group: BindGroup,
+    double_sided: bool,
+    alpha_masked: bool,
+}
+
+struct ViewportTargets {
+    width: u32,
+    height: u32,
+    bloom_w: u32,
+    bloom_h: u32,
+    _hdr_tex: Texture,
+    hdr_view: TextureView,
+    _depth_tex: Texture,
+    depth_view: TextureView,
+    _bloom_a_tex: Texture,
+    bloom_a_view: TextureView,
+    _bloom_b_tex: Texture,
+    bloom_b_view: TextureView,
+    bright_bg: BindGroup,
+    blur_x_bg: BindGroup,
+    blur_y_bg: BindGroup,
+    tonemap_bg: BindGroup,
+}
+
+struct StaticBatch {
+    mesh_idx: usize,
+    mat_idx: usize,
+    double_sided: bool,
+    alpha_masked: bool,
+    cast_shadow: bool,
+    first_instance: u32,
+    instance_count: u32,
+}
+
+// ---------------------------------------------------------------------------
+// Render3d
+// ---------------------------------------------------------------------------
+
+/// High-craft PBR 3D renderer managing GPU pipelines, shadow map, HDR/bloom targets,
+/// and uploaded 3D meshes, materials, and textures.
+pub struct Render3d {
+    device: Device,
+    queue: Queue,
+    target_format: TextureFormat,
+    encode_srgb: bool,
+
+    // Bind group layouts
+    material_bgl: BindGroupLayout,
+    skin_bgl: BindGroupLayout,
+    post_bgl: BindGroupLayout,
+
+    // Render pipelines
+    shadow_static_pipeline: RenderPipeline,
+    shadow_static_double_sided_pipeline: RenderPipeline,
+    shadow_static_alpha_pipeline: RenderPipeline,
+    shadow_static_alpha_double_sided_pipeline: RenderPipeline,
+    shadow_skinned_pipeline: RenderPipeline,
+    shadow_skinned_double_sided_pipeline: RenderPipeline,
+    shadow_skinned_alpha_pipeline: RenderPipeline,
+    shadow_skinned_alpha_double_sided_pipeline: RenderPipeline,
+    pbr_static_pipeline: RenderPipeline,
+    pbr_static_double_sided_pipeline: RenderPipeline,
+    pbr_skinned_pipeline: RenderPipeline,
+    pbr_skinned_double_sided_pipeline: RenderPipeline,
+    bright_pipeline: RenderPipeline,
+    blur_pipeline: RenderPipeline,
+    tonemap_pipeline: RenderPipeline,
+
+    // Frame & shadow resources
+    frame_uniform_buf: Buffer,
+    shadow_frame_bg: BindGroup,
+    pbr_frame_bg: BindGroup,
+    _shadow_tex: Texture,
+    shadow_view: TextureView,
+
+    // Shared samplers
+    mat_sampler: Sampler,
+    post_sampler: Sampler,
+
+    // Post-process uniform buffer (4 x 256-byte slots) & dummy texture
+    post_uniform_buf: Buffer,
+    _dummy_black_tex: Texture,
+    dummy_black_view: TextureView,
+
+    // Built-in default material fallback textures
+    default_white_tex: TextureHandle,
+    default_normal_tex: TextureHandle,
+    default_mr_tex: TextureHandle,
+
+    // Dynamic per-frame buffers (grown on demand)
+    instance_buf: Buffer,
+    instance_capacity: usize,
+    skinned_uniform_buf: Buffer,
+    skinned_capacity: usize,
+    skinned_bgs: Vec<BindGroup>,
+
+    // Viewport-sized HDR + depth + bloom render targets
+    viewport: Option<ViewportTargets>,
+
+    // Uploaded asset tables
+    meshes: Vec<GpuMesh>,
+    skinned_meshes: Vec<GpuSkinnedMesh>,
+    textures: Vec<GpuTexture>,
+    materials: Vec<GpuMaterial>,
+}
+
+impl Render3d {
+    /// Creates a new [`Render3d`] targeting `target_format` (e.g., `TextureFormat::Rgba8Unorm`,
+    /// `TextureFormat::Bgra8Unorm`, or their sRGB variants).
+    pub fn new(
+        device: &Device,
+        queue: &Queue,
+        target_format: TextureFormat,
+    ) -> GpuResult<Render3d> {
+        let pbr_shader = device.create_shader_module(&ShaderModuleDescriptor {
+            label: Some("render3d_pbr_wgsl"),
+            source: ShaderSource::Wgsl(PBR_WGSL),
+        })?;
+        let post_shader = device.create_shader_module(&ShaderModuleDescriptor {
+            label: Some("render3d_post3d_wgsl"),
+            source: ShaderSource::Wgsl(POST3D_WGSL),
+        })?;
+
+        // Bind group layouts
+        let shadow_frame_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("render3d_shadow_frame_bgl"),
+            entries: &[BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::VERTEX,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Uniform,
+                },
+            }],
+        });
+
+        let pbr_frame_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("render3d_pbr_frame_bgl"),
+            entries: &[
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::VERTEX_FRAGMENT,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Uniform,
+                    },
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture {
+                        sample_type: TextureSampleType::Depth,
+                        view_dimension: TextureViewDimension::D2,
+                    },
+                },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Sampler(SamplerBindingType::Comparison),
+                },
+            ],
+        });
+
+        let material_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("render3d_material_bgl"),
+            entries: &[
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Uniform,
+                    },
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture {
+                        sample_type: TextureSampleType::Float { filterable: true },
+                        view_dimension: TextureViewDimension::D2,
+                    },
+                },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture {
+                        sample_type: TextureSampleType::Float { filterable: true },
+                        view_dimension: TextureViewDimension::D2,
+                    },
+                },
+                BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture {
+                        sample_type: TextureSampleType::Float { filterable: true },
+                        view_dimension: TextureViewDimension::D2,
+                    },
+                },
+                BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                },
+            ],
+        });
+
+        let skin_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("render3d_skin_bgl"),
+            entries: &[BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::VERTEX,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Uniform,
+                },
+            }],
+        });
+
+        let post_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("render3d_post_bgl"),
+            entries: &[
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Uniform,
+                    },
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture {
+                        sample_type: TextureSampleType::Float { filterable: true },
+                        view_dimension: TextureViewDimension::D2,
+                    },
+                },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture {
+                        sample_type: TextureSampleType::Float { filterable: true },
+                        view_dimension: TextureViewDimension::D2,
+                    },
+                },
+                BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                },
+                BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture {
+                        sample_type: TextureSampleType::Float { filterable: false },
+                        view_dimension: TextureViewDimension::D2,
+                    },
+                },
+            ],
+        });
+
+        // Pipeline layouts (unified group 0/1 across opaque & alpha-cutout shadow pipelines)
+        let shadow_static_pl = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("render3d_shadow_static_pl"),
+            bind_group_layouts: &[&shadow_frame_bgl, &material_bgl],
+        });
+        let shadow_skinned_pl = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("render3d_shadow_skinned_pl"),
+            bind_group_layouts: &[&shadow_frame_bgl, &material_bgl, &skin_bgl],
+        });
+        let pbr_static_pl = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("render3d_pbr_static_pl"),
+            bind_group_layouts: &[&pbr_frame_bgl, &material_bgl],
+        });
+        let pbr_skinned_pl = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("render3d_pbr_skinned_pl"),
+            bind_group_layouts: &[&pbr_frame_bgl, &material_bgl, &skin_bgl],
+        });
+        let post_pl = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("render3d_post_pl"),
+            bind_group_layouts: &[&post_bgl],
+        });
+
+        // Vertex layouts matching anim3d::Vertex3d (64B), InstanceRaw (96B), and
+        // anim3d::SkinnedVertex3d (88B)
+        let static_vert_attrs = [
+            VertexAttribute {
+                format: VertexFormat::Float32x3,
+                offset: 0,
+                shader_location: 0,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x3,
+                offset: 12,
+                shader_location: 1,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 24,
+                shader_location: 2,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x2,
+                offset: 40,
+                shader_location: 3,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 48,
+                shader_location: 4,
+            },
+        ];
+        let instance_attrs = [
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 0,
+                shader_location: 5,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 16,
+                shader_location: 6,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 32,
+                shader_location: 7,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 48,
+                shader_location: 8,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 64,
+                shader_location: 9,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 80,
+                shader_location: 10,
+            },
+        ];
+        let static_buffers = [
+            VertexBufferLayout {
+                array_stride: std::mem::size_of::<Vertex3d>() as u64,
+                step_mode: VertexStepMode::Vertex,
+                attributes: &static_vert_attrs,
+            },
+            VertexBufferLayout {
+                array_stride: std::mem::size_of::<InstanceRaw>() as u64,
+                step_mode: VertexStepMode::Instance,
+                attributes: &instance_attrs,
+            },
+        ];
+
+        let skinned_vert_attrs = [
+            VertexAttribute {
+                format: VertexFormat::Float32x3,
+                offset: 0,
+                shader_location: 0,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x3,
+                offset: 12,
+                shader_location: 1,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 24,
+                shader_location: 2,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x2,
+                offset: 40,
+                shader_location: 3,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 48,
+                shader_location: 4,
+            },
+            VertexAttribute {
+                format: VertexFormat::Uint32x2,
+                offset: 64,
+                shader_location: 5,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 72,
+                shader_location: 6,
+            },
+        ];
+        let skinned_buffers = [VertexBufferLayout {
+            array_stride: std::mem::size_of::<SkinnedVertex3d>() as u64,
+            step_mode: VertexStepMode::Vertex,
+            attributes: &skinned_vert_attrs,
+        }];
+
+        let depth_state = DepthStencilState {
+            format: TextureFormat::Depth32Float,
+            depth_write_enabled: true,
+            depth_compare: CompareFunction::LessEqual,
+            stencil: StencilState::default(),
+        };
+
+        // Shadow pipelines (opaque depth-only + alpha-cutout fragment discard, single/double-sided)
+        let shadow_static_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("render3d_shadow_static_pipe"),
+            layout: Some(&shadow_static_pl),
+            vertex: VertexState {
+                module: &pbr_shader,
+                entry_point: "vs_shadow_static",
+                buffers: &static_buffers,
+            },
+            primitive: PrimitiveState {
+                topology: PrimitiveTopology::TriangleList,
+                front_face: FrontFace::Ccw,
+                cull_mode: Some(Face::Back),
+            },
+            depth_stencil: Some(depth_state),
+            multisample: MultisampleState::default(),
+            fragment: None,
+        })?;
+
+        let shadow_static_double_sided_pipeline =
+            device.create_render_pipeline(&RenderPipelineDescriptor {
+                label: Some("render3d_shadow_static_ds_pipe"),
+                layout: Some(&shadow_static_pl),
+                vertex: VertexState {
+                    module: &pbr_shader,
+                    entry_point: "vs_shadow_static",
+                    buffers: &static_buffers,
+                },
+                primitive: PrimitiveState {
+                    topology: PrimitiveTopology::TriangleList,
+                    front_face: FrontFace::Ccw,
+                    cull_mode: None,
+                },
+                depth_stencil: Some(depth_state),
+                multisample: MultisampleState::default(),
+                fragment: None,
+            })?;
+
+        let shadow_static_alpha_pipeline =
+            device.create_render_pipeline(&RenderPipelineDescriptor {
+                label: Some("render3d_shadow_static_alpha_pipe"),
+                layout: Some(&shadow_static_pl),
+                vertex: VertexState {
+                    module: &pbr_shader,
+                    entry_point: "vs_shadow_alpha_static",
+                    buffers: &static_buffers,
+                },
+                primitive: PrimitiveState {
+                    topology: PrimitiveTopology::TriangleList,
+                    front_face: FrontFace::Ccw,
+                    cull_mode: Some(Face::Back),
+                },
+                depth_stencil: Some(depth_state),
+                multisample: MultisampleState::default(),
+                fragment: Some(FragmentState {
+                    module: &pbr_shader,
+                    entry_point: "fs_shadow_alpha",
+                    targets: &[],
+                }),
+            })?;
+
+        let shadow_static_alpha_double_sided_pipeline =
+            device.create_render_pipeline(&RenderPipelineDescriptor {
+                label: Some("render3d_shadow_static_alpha_ds_pipe"),
+                layout: Some(&shadow_static_pl),
+                vertex: VertexState {
+                    module: &pbr_shader,
+                    entry_point: "vs_shadow_alpha_static",
+                    buffers: &static_buffers,
+                },
+                primitive: PrimitiveState {
+                    topology: PrimitiveTopology::TriangleList,
+                    front_face: FrontFace::Ccw,
+                    cull_mode: None,
+                },
+                depth_stencil: Some(depth_state),
+                multisample: MultisampleState::default(),
+                fragment: Some(FragmentState {
+                    module: &pbr_shader,
+                    entry_point: "fs_shadow_alpha",
+                    targets: &[],
+                }),
+            })?;
+
+        let shadow_skinned_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("render3d_shadow_skinned_pipe"),
+            layout: Some(&shadow_skinned_pl),
+            vertex: VertexState {
+                module: &pbr_shader,
+                entry_point: "vs_shadow_skinned",
+                buffers: &skinned_buffers,
+            },
+            primitive: PrimitiveState {
+                topology: PrimitiveTopology::TriangleList,
+                front_face: FrontFace::Ccw,
+                cull_mode: Some(Face::Back),
+            },
+            depth_stencil: Some(depth_state),
+            multisample: MultisampleState::default(),
+            fragment: None,
+        })?;
+
+        let shadow_skinned_double_sided_pipeline =
+            device.create_render_pipeline(&RenderPipelineDescriptor {
+                label: Some("render3d_shadow_skinned_ds_pipe"),
+                layout: Some(&shadow_skinned_pl),
+                vertex: VertexState {
+                    module: &pbr_shader,
+                    entry_point: "vs_shadow_skinned",
+                    buffers: &skinned_buffers,
+                },
+                primitive: PrimitiveState {
+                    topology: PrimitiveTopology::TriangleList,
+                    front_face: FrontFace::Ccw,
+                    cull_mode: None,
+                },
+                depth_stencil: Some(depth_state),
+                multisample: MultisampleState::default(),
+                fragment: None,
+            })?;
+
+        let shadow_skinned_alpha_pipeline =
+            device.create_render_pipeline(&RenderPipelineDescriptor {
+                label: Some("render3d_shadow_skinned_alpha_pipe"),
+                layout: Some(&shadow_skinned_pl),
+                vertex: VertexState {
+                    module: &pbr_shader,
+                    entry_point: "vs_shadow_alpha_skinned",
+                    buffers: &skinned_buffers,
+                },
+                primitive: PrimitiveState {
+                    topology: PrimitiveTopology::TriangleList,
+                    front_face: FrontFace::Ccw,
+                    cull_mode: Some(Face::Back),
+                },
+                depth_stencil: Some(depth_state),
+                multisample: MultisampleState::default(),
+                fragment: Some(FragmentState {
+                    module: &pbr_shader,
+                    entry_point: "fs_shadow_alpha",
+                    targets: &[],
+                }),
+            })?;
+
+        let shadow_skinned_alpha_double_sided_pipeline =
+            device.create_render_pipeline(&RenderPipelineDescriptor {
+                label: Some("render3d_shadow_skinned_alpha_ds_pipe"),
+                layout: Some(&shadow_skinned_pl),
+                vertex: VertexState {
+                    module: &pbr_shader,
+                    entry_point: "vs_shadow_alpha_skinned",
+                    buffers: &skinned_buffers,
+                },
+                primitive: PrimitiveState {
+                    topology: PrimitiveTopology::TriangleList,
+                    front_face: FrontFace::Ccw,
+                    cull_mode: None,
+                },
+                depth_stencil: Some(depth_state),
+                multisample: MultisampleState::default(),
+                fragment: Some(FragmentState {
+                    module: &pbr_shader,
+                    entry_point: "fs_shadow_alpha",
+                    targets: &[],
+                }),
+            })?;
+
+        // Main HDR PBR pipelines
+        let hdr_targets = [ColorTargetState::opaque(TextureFormat::Rgba16Float)];
+        let pbr_static_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("render3d_pbr_static_pipe"),
+            layout: Some(&pbr_static_pl),
+            vertex: VertexState {
+                module: &pbr_shader,
+                entry_point: "vs_static",
+                buffers: &static_buffers,
+            },
+            primitive: PrimitiveState {
+                topology: PrimitiveTopology::TriangleList,
+                front_face: FrontFace::Ccw,
+                cull_mode: Some(Face::Back),
+            },
+            depth_stencil: Some(depth_state),
+            multisample: MultisampleState::default(),
+            fragment: Some(FragmentState {
+                module: &pbr_shader,
+                entry_point: "fs_pbr",
+                targets: &hdr_targets,
+            }),
+        })?;
+
+        let pbr_static_double_sided_pipeline =
+            device.create_render_pipeline(&RenderPipelineDescriptor {
+                label: Some("render3d_pbr_static_ds_pipe"),
+                layout: Some(&pbr_static_pl),
+                vertex: VertexState {
+                    module: &pbr_shader,
+                    entry_point: "vs_static",
+                    buffers: &static_buffers,
+                },
+                primitive: PrimitiveState {
+                    topology: PrimitiveTopology::TriangleList,
+                    front_face: FrontFace::Ccw,
+                    cull_mode: None,
+                },
+                depth_stencil: Some(depth_state),
+                multisample: MultisampleState::default(),
+                fragment: Some(FragmentState {
+                    module: &pbr_shader,
+                    entry_point: "fs_pbr",
+                    targets: &hdr_targets,
+                }),
+            })?;
+
+        let pbr_skinned_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("render3d_pbr_skinned_pipe"),
+            layout: Some(&pbr_skinned_pl),
+            vertex: VertexState {
+                module: &pbr_shader,
+                entry_point: "vs_skinned",
+                buffers: &skinned_buffers,
+            },
+            primitive: PrimitiveState {
+                topology: PrimitiveTopology::TriangleList,
+                front_face: FrontFace::Ccw,
+                cull_mode: Some(Face::Back),
+            },
+            depth_stencil: Some(depth_state),
+            multisample: MultisampleState::default(),
+            fragment: Some(FragmentState {
+                module: &pbr_shader,
+                entry_point: "fs_pbr",
+                targets: &hdr_targets,
+            }),
+        })?;
+
+        let pbr_skinned_double_sided_pipeline =
+            device.create_render_pipeline(&RenderPipelineDescriptor {
+                label: Some("render3d_pbr_skinned_ds_pipe"),
+                layout: Some(&pbr_skinned_pl),
+                vertex: VertexState {
+                    module: &pbr_shader,
+                    entry_point: "vs_skinned",
+                    buffers: &skinned_buffers,
+                },
+                primitive: PrimitiveState {
+                    topology: PrimitiveTopology::TriangleList,
+                    front_face: FrontFace::Ccw,
+                    cull_mode: None,
+                },
+                depth_stencil: Some(depth_state),
+                multisample: MultisampleState::default(),
+                fragment: Some(FragmentState {
+                    module: &pbr_shader,
+                    entry_point: "fs_pbr",
+                    targets: &hdr_targets,
+                }),
+            })?;
+
+        // Post-processing pipelines (bright extract, separable Gaussian blur, ACES tonemap)
+        let bright_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("render3d_bright_pipe"),
+            layout: Some(&post_pl),
+            vertex: VertexState {
+                module: &post_shader,
+                entry_point: "vs_fullscreen",
+                buffers: &[],
+            },
+            primitive: PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: MultisampleState::default(),
+            fragment: Some(FragmentState {
+                module: &post_shader,
+                entry_point: "fs_bright_extract",
+                targets: &hdr_targets,
+            }),
+        })?;
+
+        let blur_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("render3d_blur_pipe"),
+            layout: Some(&post_pl),
+            vertex: VertexState {
+                module: &post_shader,
+                entry_point: "vs_fullscreen",
+                buffers: &[],
+            },
+            primitive: PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: MultisampleState::default(),
+            fragment: Some(FragmentState {
+                module: &post_shader,
+                entry_point: "fs_blur",
+                targets: &hdr_targets,
+            }),
+        })?;
+
+        let out_targets = [ColorTargetState::opaque(target_format)];
+        let tonemap_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("render3d_tonemap_pipe"),
+            layout: Some(&post_pl),
+            vertex: VertexState {
+                module: &post_shader,
+                entry_point: "vs_fullscreen",
+                buffers: &[],
+            },
+            primitive: PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: MultisampleState::default(),
+            fragment: Some(FragmentState {
+                module: &post_shader,
+                entry_point: "fs_tonemap",
+                targets: &out_targets,
+            }),
+        })?;
+
+        // Shadow map texture & comparison sampler
+        let shadow_tex = device.create_texture(&TextureDescriptor {
+            label: Some("render3d_shadow_map"),
+            size: Extent3d::d2(SHADOW_MAP_SIZE, SHADOW_MAP_SIZE),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Depth32Float,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+        })?;
+        let shadow_view = shadow_tex.create_view(&TextureViewDescriptor::default())?;
+
+        let shadow_sampler = device.create_sampler(&SamplerDescriptor {
+            label: Some("render3d_shadow_sampler"),
+            address_mode_u: AddressMode::ClampToEdge,
+            address_mode_v: AddressMode::ClampToEdge,
+            address_mode_w: AddressMode::ClampToEdge,
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            mipmap_filter: FilterMode::Nearest,
+            compare: Some(CompareFunction::LessEqual),
+            ..SamplerDescriptor::default()
+        })?;
+
+        let mat_sampler = device.create_sampler(&SamplerDescriptor {
+            label: Some("render3d_mat_sampler"),
+            address_mode_u: AddressMode::Repeat,
+            address_mode_v: AddressMode::Repeat,
+            address_mode_w: AddressMode::Repeat,
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            mipmap_filter: FilterMode::Linear,
+            anisotropy_clamp: 16,
+            ..SamplerDescriptor::default()
+        })?;
+
+        let post_sampler = device.create_sampler(&SamplerDescriptor {
+            label: Some("render3d_post_sampler"),
+            address_mode_u: AddressMode::ClampToEdge,
+            address_mode_v: AddressMode::ClampToEdge,
+            address_mode_w: AddressMode::ClampToEdge,
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            mipmap_filter: FilterMode::Nearest,
+            ..SamplerDescriptor::default()
+        })?;
+
+        // Frame uniform buffer & bind groups
+        let frame_uniform_size =
+            ((std::mem::size_of::<FrameUniform>() as u64 + 255) & !255).max(256);
+        let frame_uniform_buf = device.create_buffer(&BufferDescriptor {
+            label: Some("render3d_frame_uniform"),
+            size: frame_uniform_size,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })?;
+
+        let shadow_frame_bg = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("render3d_shadow_frame_bg"),
+            layout: &shadow_frame_bgl,
+            entries: &[BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::Buffer {
+                    buffer: &frame_uniform_buf,
+                    offset: 0,
+                    size: Some(frame_uniform_size),
+                },
+            }],
+        })?;
+
+        let pbr_frame_bg = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("render3d_pbr_frame_bg"),
+            layout: &pbr_frame_bgl,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer {
+                        buffer: &frame_uniform_buf,
+                        offset: 0,
+                        size: Some(frame_uniform_size),
+                    },
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::TextureView(&shadow_view),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Sampler(&shadow_sampler),
+                },
+            ],
+        })?;
+
+        let post_uniform_buf = device.create_buffer(&BufferDescriptor {
+            label: Some("render3d_post_uniform"),
+            size: POST_UNIFORM_STRIDE * 4,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })?;
+
+        // 1x1 black dummy texture for unused aux slot in post-process passes
+        let dummy_black_tex = device.create_texture(&TextureDescriptor {
+            label: Some("render3d_dummy_black"),
+            size: Extent3d::d2(1, 1),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING,
+        })?;
+        queue.write_texture_with_mips(&dummy_black_tex, 1, 1, &[0, 0, 0, 255])?;
+        let dummy_black_view = dummy_black_tex.create_view(&TextureViewDescriptor::default())?;
+
+        // Dynamic instance and skinned uniform buffers
+        let initial_instances = 64usize;
+        let instance_buf = device.create_buffer(&BufferDescriptor {
+            label: Some("render3d_instance_buf"),
+            size: (initial_instances * std::mem::size_of::<InstanceRaw>()) as u64,
+            usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })?;
+
+        let initial_skinned = 8usize;
+        let skinned_uniform_buf = device.create_buffer(&BufferDescriptor {
+            label: Some("render3d_skinned_uniform_buf"),
+            size: (initial_skinned as u64) * SKINNED_UNIFORM_STRIDE,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })?;
+        let skinned_bgs =
+            build_skinned_bind_groups(device, &skin_bgl, &skinned_uniform_buf, initial_skinned)?;
+
+        let mut renderer = Render3d {
+            device: device.clone(),
+            queue: queue.clone(),
+            target_format,
+            encode_srgb: !is_srgb_format(target_format),
+            material_bgl,
+            skin_bgl,
+            post_bgl,
+            shadow_static_pipeline,
+            shadow_static_double_sided_pipeline,
+            shadow_static_alpha_pipeline,
+            shadow_static_alpha_double_sided_pipeline,
+            shadow_skinned_pipeline,
+            shadow_skinned_double_sided_pipeline,
+            shadow_skinned_alpha_pipeline,
+            shadow_skinned_alpha_double_sided_pipeline,
+            pbr_static_pipeline,
+            pbr_static_double_sided_pipeline,
+            pbr_skinned_pipeline,
+            pbr_skinned_double_sided_pipeline,
+            bright_pipeline,
+            blur_pipeline,
+            tonemap_pipeline,
+            frame_uniform_buf,
+            shadow_frame_bg,
+            pbr_frame_bg,
+            _shadow_tex: shadow_tex,
+            shadow_view,
+            mat_sampler,
+            post_sampler,
+            post_uniform_buf,
+            _dummy_black_tex: dummy_black_tex,
+            dummy_black_view,
+            default_white_tex: TextureHandle(0),
+            default_normal_tex: TextureHandle(0),
+            default_mr_tex: TextureHandle(0),
+            instance_buf,
+            instance_capacity: initial_instances,
+            skinned_uniform_buf,
+            skinned_capacity: initial_skinned,
+            skinned_bgs,
+            viewport: None,
+            meshes: Vec::new(),
+            skinned_meshes: Vec::new(),
+            textures: Vec::new(),
+            materials: Vec::new(),
+        };
+
+        // Built-in 1x1 fallback textures (with mipmaps enabled)
+        renderer.default_white_tex = renderer.upload_texture_rgba8(1, 1, &[255, 255, 255, 255])?;
+        renderer.default_normal_tex =
+            renderer.upload_texture_rgba8_linear(1, 1, &[128, 128, 255, 255])?;
+        renderer.default_mr_tex =
+            renderer.upload_texture_rgba8_linear(1, 1, &[255, 255, 255, 255])?;
+
+        Ok(renderer)
+    }
+
+    /// Returns the output `gpu::TextureFormat` this renderer was configured for.
+    #[inline]
+    pub fn target_format(&self) -> TextureFormat {
+        self.target_format
+    }
+
+    /// Uploads a rigid `anim3d::MeshData` to GPU vertex and index buffers.
+    pub fn upload_mesh(&mut self, mesh: &MeshData) -> GpuResult<MeshHandle> {
+        if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+            return Err(GpuError::Validation(
+                "upload_mesh requires non-empty vertices and indices".to_string(),
+            ));
+        }
+        let vertex_buf = self.device.create_buffer_init(&BufferInitDescriptor {
+            label: Some("render3d_mesh_vb"),
+            contents: mesh.vertex_bytes(),
+            usage: BufferUsages::VERTEX,
+        })?;
+        let index_buf = self.device.create_buffer_init(&BufferInitDescriptor {
+            label: Some("render3d_mesh_ib"),
+            contents: mesh.index_bytes(),
+            usage: BufferUsages::INDEX,
+        })?;
+        let handle = MeshHandle(self.meshes.len() as u32);
+        self.meshes.push(GpuMesh {
+            vertex_buf,
+            index_buf,
+            index_count: mesh.indices.len() as u32,
+        });
+        Ok(handle)
+    }
+
+    /// Uploads a skeletal-skinned `anim3d::SkinnedMeshData` to GPU vertex and index buffers.
+    pub fn upload_skinned_mesh(&mut self, mesh: &SkinnedMeshData) -> GpuResult<SkinnedMeshHandle> {
+        if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+            return Err(GpuError::Validation(
+                "upload_skinned_mesh requires non-empty vertices and indices".to_string(),
+            ));
+        }
+        let vertex_buf = self.device.create_buffer_init(&BufferInitDescriptor {
+            label: Some("render3d_skinned_vb"),
+            contents: mesh.vertex_bytes(),
+            usage: BufferUsages::VERTEX,
+        })?;
+        let index_buf = self.device.create_buffer_init(&BufferInitDescriptor {
+            label: Some("render3d_skinned_ib"),
+            contents: mesh.index_bytes(),
+            usage: BufferUsages::INDEX,
+        })?;
+        let handle = SkinnedMeshHandle(self.skinned_meshes.len() as u32);
+        self.skinned_meshes.push(GpuSkinnedMesh {
+            vertex_buf,
+            index_buf,
+            index_count: mesh.indices.len() as u32,
+        });
+        Ok(handle)
+    }
+
+    /// Uploads an sRGB RGBA8 color texture (albedo/emissive) with a full box-filtered mipmap chain.
+    pub fn upload_texture_rgba8(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> GpuResult<TextureHandle> {
+        self.upload_texture_rgba8_with_format(width, height, rgba, TextureFormat::Rgba8UnormSrgb)
+    }
+
+    /// Uploads a linear RGBA8 data texture (normal map or metallic-roughness map) with a full
+    /// box-filtered mipmap chain.
+    pub fn upload_texture_rgba8_linear(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> GpuResult<TextureHandle> {
+        self.upload_texture_rgba8_with_format(width, height, rgba, TextureFormat::Rgba8Unorm)
+    }
+
+    fn upload_texture_rgba8_with_format(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        format: TextureFormat,
+    ) -> GpuResult<TextureHandle> {
+        let levels = mip_level_count(width, height);
+        let tex = self.device.create_texture(&TextureDescriptor {
+            label: Some("render3d_tex"),
+            size: Extent3d::d2(width, height),
+            mip_level_count: levels,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format,
+            usage: TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING,
+        })?;
+        let _uploaded = self
+            .queue
+            .write_texture_with_mips(&tex, width, height, rgba)?;
+        let view = tex.create_view(&TextureViewDescriptor::default())?;
+        let handle = TextureHandle(self.textures.len() as u32);
+        self.textures.push(GpuTexture {
+            _texture: tex,
+            view,
+        });
+        Ok(handle)
+    }
+
+    /// Uploads a [`Material3d`] uniform buffer and binds its albedo, normal, and metallic-roughness
+    /// textures (falling back cleanly to built-in 1×1 default textures).
+    pub fn upload_material(&mut self, mat: &Material3d) -> GpuResult<MaterialHandle> {
+        let albedo_idx = mat.albedo_tex.unwrap_or(self.default_white_tex).0 as usize;
+        let normal_idx = mat.normal_tex.unwrap_or(self.default_normal_tex).0 as usize;
+        let mr_idx = mat.mr_tex.unwrap_or(self.default_mr_tex).0 as usize;
+
+        if albedo_idx >= self.textures.len()
+            || normal_idx >= self.textures.len()
+            || mr_idx >= self.textures.len()
+        {
+            return Err(GpuError::Validation(
+                "upload_material referenced an invalid TextureHandle".to_string(),
+            ));
+        }
+
+        let alpha_cutoff = mat.alpha_cutoff.clamp(0.0, 1.0);
+        let u = MaterialUniform {
+            base_color: mat.base_color,
+            emissive_metallic: [
+                mat.emissive[0],
+                mat.emissive[1],
+                mat.emissive[2],
+                mat.metallic.clamp(0.0, 1.0),
+            ],
+            roughness_nscale: [
+                mat.roughness.clamp(0.045, 1.0),
+                mat.normal_scale.max(0.0),
+                alpha_cutoff,
+                0.0,
+            ],
+        };
+        let uniform_buf = self.device.create_buffer_init(&BufferInitDescriptor {
+            label: Some("render3d_mat_uniform"),
+            contents: struct_as_bytes(&u),
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+        })?;
+
+        let bind_group = self.device.create_bind_group(&BindGroupDescriptor {
+            label: Some("render3d_mat_bg"),
+            layout: &self.material_bgl,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer {
+                        buffer: &uniform_buf,
+                        offset: 0,
+                        size: Some(std::mem::size_of::<MaterialUniform>() as u64),
+                    },
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::TextureView(&self.textures[albedo_idx].view),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::TextureView(&self.textures[normal_idx].view),
+                },
+                BindGroupEntry {
+                    binding: 3,
+                    resource: BindingResource::TextureView(&self.textures[mr_idx].view),
+                },
+                BindGroupEntry {
+                    binding: 4,
+                    resource: BindingResource::Sampler(&self.mat_sampler),
+                },
+            ],
+        })?;
+
+        let handle = MaterialHandle(self.materials.len() as u32);
+        self.materials.push(GpuMaterial {
+            _uniform_buf: uniform_buf,
+            bind_group,
+            double_sided: mat.double_sided,
+            alpha_masked: alpha_cutoff > 0.0,
+        });
+        Ok(handle)
+    }
+
+    /// Uploads all images, PBR materials, and rigid/skinned mesh primitives from a parsed
+    /// `gltf::GltfDocument`, returning a [`LoadedGltf`] ready for scene submission.
+    pub fn upload_gltf_doc(&mut self, doc: &GltfDocument) -> GpuResult<LoadedGltf> {
+        // Identify which glTF images are linear data maps (normal / metallic-roughness /
+        // occlusion).
+        let mut is_linear_img = vec![false; doc.images.len()];
+        for mat in doc.materials.iter() {
+            if let Some(i) = mat.normal_tex {
+                if i < is_linear_img.len() {
+                    is_linear_img[i] = true;
+                }
+            }
+            if let Some(i) = mat.metallic_roughness_tex {
+                if i < is_linear_img.len() {
+                    is_linear_img[i] = true;
+                }
+            }
+            if let Some(i) = mat.occlusion_tex {
+                if i < is_linear_img.len() {
+                    is_linear_img[i] = true;
+                }
+            }
+        }
+
+        let mut loaded = LoadedGltf {
+            textures: Vec::with_capacity(doc.images.len()),
+            materials: Vec::with_capacity(doc.materials.len()),
+            meshes: Vec::new(),
+            skinned_meshes: Vec::new(),
+            aabb: Aabb::EMPTY,
+        };
+
+        for (idx, img) in doc.images.iter().enumerate() {
+            let handle = if is_linear_img[idx] {
+                self.upload_texture_rgba8_linear(img.width, img.height, &img.rgba)?
+            } else {
+                self.upload_texture_rgba8(img.width, img.height, &img.rgba)?
+            };
+            loaded.textures.push(handle);
+        }
+
+        for mat in doc.materials.iter() {
+            let alpha_cutoff = if mat.alpha_mode == AlphaMode::Mask {
+                mat.alpha_cutoff.clamp(0.01, 0.99)
+            } else {
+                0.0
+            };
+            let mat3d = Material3d {
+                base_color: mat.base_color_factor,
+                metallic: mat.metallic_factor,
+                roughness: mat.roughness_factor,
+                emissive: mat.emissive_factor,
+                normal_scale: mat.normal_scale,
+                alpha_cutoff,
+                double_sided: mat.double_sided,
+                albedo_tex: mat
+                    .base_color_tex
+                    .and_then(|i| loaded.textures.get(i).copied()),
+                normal_tex: mat.normal_tex.and_then(|i| loaded.textures.get(i).copied()),
+                mr_tex: mat
+                    .metallic_roughness_tex
+                    .and_then(|i| loaded.textures.get(i).copied()),
+            };
+            loaded.materials.push(self.upload_material(&mat3d)?);
+        }
+
+        let mut default_mat: Option<MaterialHandle> = None;
+        let world_transforms = doc.world_transforms();
+
+        // Collect (node_name, mesh_idx, skin_idx, world_transform) pairs.
+        let mut placements: Vec<(Option<String>, usize, Option<usize>, Mat4)> = Vec::new();
+        if !doc.nodes.is_empty() {
+            for (ni, node) in doc.nodes.iter().enumerate() {
+                if let Some(mesh_idx) = node.mesh {
+                    let xf = world_transforms.get(ni).copied().unwrap_or(Mat4::IDENTITY);
+                    placements.push((node.name.clone(), mesh_idx, node.skin, xf));
+                }
+            }
+        } else {
+            for (mi, mesh) in doc.meshes.iter().enumerate() {
+                placements.push((mesh.name.clone(), mi, None, Mat4::IDENTITY));
+            }
+        }
+
+        for (node_name, mesh_idx, skin_opt, node_xf) in placements.into_iter() {
+            let Some(gltf_mesh) = doc.meshes.get(mesh_idx) else {
+                continue;
+            };
+            for prim in gltf_mesh.primitives.iter() {
+                if prim.positions.is_empty() {
+                    continue;
+                }
+                let indices = triangulate_primitive_indices(prim);
+                if indices.len() < 3 {
+                    continue;
+                }
+
+                let v_count = prim.positions.len();
+                let has_normals = prim.normals.len() == v_count;
+                let has_tangents = prim.tangents.len() == v_count;
+                let has_uvs = prim.uvs.len() == v_count;
+                let has_colors = prim.colors.len() == v_count;
+
+                let mut base_mesh = MeshData::with_capacity(v_count, indices.len());
+                for i in 0..v_count {
+                    base_mesh.vertices.push(Vertex3d {
+                        pos: prim.positions[i],
+                        normal: if has_normals {
+                            prim.normals[i]
+                        } else {
+                            [0.0, 1.0, 0.0]
+                        },
+                        tangent: if has_tangents {
+                            prim.tangents[i]
+                        } else {
+                            [1.0, 0.0, 0.0, 1.0]
+                        },
+                        uv: if has_uvs { prim.uvs[i] } else { [0.0, 0.0] },
+                        color: if has_colors {
+                            prim.colors[i]
+                        } else {
+                            [1.0, 1.0, 1.0, 1.0]
+                        },
+                    });
+                }
+                base_mesh.indices = indices;
+
+                if !has_normals {
+                    base_mesh.compute_smooth_normals();
+                }
+                if !has_tangents {
+                    base_mesh.compute_tangents();
+                }
+
+                let prim_aabb = base_mesh.aabb().transform(node_xf);
+                loaded.aabb.expand_aabb(prim_aabb);
+
+                let mat_handle = match prim
+                    .material
+                    .and_then(|mi| loaded.materials.get(mi).copied())
+                {
+                    Some(h) => h,
+                    None => {
+                        if let Some(h) = default_mat {
+                            h
+                        } else {
+                            let h = self.upload_material(&Material3d::default())?;
+                            default_mat = Some(h);
+                            h
+                        }
+                    }
+                };
+
+                let part_name = node_name.clone().or_else(|| gltf_mesh.name.clone());
+                let is_skinned = skin_opt.is_some()
+                    && prim.joints.len() == v_count
+                    && prim.weights.len() == v_count;
+
+                if let (true, Some(skin_index)) = (is_skinned, skin_opt) {
+                    let mut sk_mesh = SkinnedMeshData::new();
+                    sk_mesh.vertices.reserve(v_count);
+                    for i in 0..v_count {
+                        sk_mesh.vertices.push(SkinnedVertex3d::from_vertex(
+                            base_mesh.vertices[i],
+                            prim.joints[i],
+                            prim.weights[i],
+                        ));
+                    }
+                    sk_mesh.indices = base_mesh.indices;
+                    let sk_handle = self.upload_skinned_mesh(&sk_mesh)?;
+                    loaded.skinned_meshes.push(LoadedGltfSkinnedPart {
+                        name: part_name,
+                        mesh: sk_handle,
+                        material: mat_handle,
+                        node_transform: node_xf,
+                        skin_index,
+                    });
+                } else {
+                    let mesh_handle = self.upload_mesh(&base_mesh)?;
+                    loaded.meshes.push(LoadedGltfPart {
+                        name: part_name,
+                        mesh: mesh_handle,
+                        material: mat_handle,
+                        node_transform: node_xf,
+                    });
+                }
+            }
+        }
+
+        Ok(loaded)
+    }
+
+    /// Renders `scene` through the full shadow -> HDR PBR -> bloom -> ACES tonemap pipeline into
+    /// `out_view` of size `(width, height)`.
+    pub fn render(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        enc: &mut CommandEncoder,
+        out_view: &TextureView,
+        width: u32,
+        height: u32,
+        scene: &Scene3d,
+    ) -> GpuResult<()> {
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+
+        self.ensure_viewport_targets(device, width, height)?;
+
+        // 1. Upload FrameUniform (camera, sun/shadow matrix, ambient, fog, up to 32 lights)
+        let aspect = (width as f32) / (height as f32).max(1.0);
+        let view_proj = scene.camera.view_proj(aspect);
+        let eye = scene.camera.eye_position();
+        let sun_dir = scene
+            .sun_dir
+            .try_normalize()
+            .unwrap_or_else(|| Vec3::new(0.45, 0.82, 0.35).normalize());
+        let light_view_proj =
+            compute_shadow_view_proj(scene.camera.target, sun_dir, scene.shadow_radius);
+
+        let mut gpu_lights = [GpuLight::default(); MAX_LIGHTS];
+        let light_count = scene.lights.len().min(MAX_LIGHTS);
+        for i in 0..light_count {
+            let l = &scene.lights[i];
+            let (dir_inner, params) = match l.kind {
+                LightKind::Point => ([0.0, -1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]),
+                LightKind::Spot {
+                    direction,
+                    inner_cone_rad,
+                    outer_cone_rad,
+                } => {
+                    let d = direction.try_normalize().unwrap_or(Vec3::NEG_Y);
+                    (
+                        [d.x, d.y, d.z, inner_cone_rad.cos()],
+                        [outer_cone_rad.cos(), 1.0, 0.0, 0.0],
+                    )
+                }
+            };
+            gpu_lights[i] = GpuLight {
+                pos_range: [l.position.x, l.position.y, l.position.z, l.range.max(0.05)],
+                color_intensity: [l.color[0], l.color[1], l.color[2], l.intensity.max(0.0)],
+                dir_inner,
+                params,
+            };
+        }
+
+        let frame_u = FrameUniform {
+            view_proj: view_proj.to_cols_array(),
+            light_view_proj: light_view_proj.to_cols_array(),
+            camera_pos: [eye.x, eye.y, eye.z, 1.0 / (SHADOW_MAP_SIZE as f32)],
+            sun_dir_intensity: [
+                sun_dir.x,
+                sun_dir.y,
+                sun_dir.z,
+                scene.sun_intensity.max(0.0),
+            ],
+            sun_color_bias: [
+                scene.sun_color[0],
+                scene.sun_color[1],
+                scene.sun_color[2],
+                scene.shadow_bias.max(0.0),
+            ],
+            sky_ambient_nbias: [
+                scene.sky_ambient[0],
+                scene.sky_ambient[1],
+                scene.sky_ambient[2],
+                scene.shadow_normal_bias.max(0.0),
+            ],
+            ground_ambient_fog: [
+                scene.ground_ambient[0],
+                scene.ground_ambient[1],
+                scene.ground_ambient[2],
+                scene.fog_density.max(0.0),
+            ],
+            fog_color_height: [
+                scene.fog_color[0],
+                scene.fog_color[1],
+                scene.fog_color[2],
+                scene.fog_height_falloff.max(0.0),
+            ],
+            light_counts: [light_count as u32, 0, 0, 0],
+            lights: gpu_lights,
+        };
+        queue.write_buffer(&self.frame_uniform_buf, 0, struct_as_bytes(&frame_u))?;
+
+        // 2. Sort & pack static instances into hardware-instanced batches by (mesh, material,
+        //    shadow)
+        let mut sorted_indices: Vec<usize> = Vec::with_capacity(scene.instances.len());
+        for (idx, inst) in scene.instances.iter().enumerate() {
+            if (inst.mesh.0 as usize) < self.meshes.len()
+                && (inst.material.0 as usize) < self.materials.len()
+            {
+                sorted_indices.push(idx);
+            }
+        }
+        sorted_indices.sort_by_key(|&i| {
+            let inst = &scene.instances[i];
+            (inst.mesh.0, inst.material.0, inst.cast_shadow)
+        });
+
+        let mut packed_instances: Vec<InstanceRaw> = Vec::with_capacity(sorted_indices.len());
+        let mut batches: Vec<StaticBatch> = Vec::new();
+        for &src_i in sorted_indices.iter() {
+            let inst = &scene.instances[src_i];
+            let mesh_idx = inst.mesh.0 as usize;
+            let mat_idx = inst.material.0 as usize;
+            let double_sided = self.materials[mat_idx].double_sided;
+            let alpha_masked = self.materials[mat_idx].alpha_masked;
+
+            let can_merge = batches.last().is_some_and(|b| {
+                b.mesh_idx == mesh_idx && b.mat_idx == mat_idx && b.cast_shadow == inst.cast_shadow
+            });
+            if can_merge {
+                if let Some(last) = batches.last_mut() {
+                    last.instance_count += 1;
+                }
+            } else {
+                batches.push(StaticBatch {
+                    mesh_idx,
+                    mat_idx,
+                    double_sided,
+                    alpha_masked,
+                    cast_shadow: inst.cast_shadow,
+                    first_instance: packed_instances.len() as u32,
+                    instance_count: 1,
+                });
+            }
+
+            let m = inst.transform;
+            packed_instances.push(InstanceRaw {
+                model_c0: m.x_axis.to_array(),
+                model_c1: m.y_axis.to_array(),
+                model_c2: m.z_axis.to_array(),
+                model_c3: m.w_axis.to_array(),
+                color: inst.color,
+                emissive: inst.emissive,
+            });
+        }
+
+        if !packed_instances.is_empty() {
+            self.ensure_instance_capacity(device, packed_instances.len())?;
+            queue.write_buffer(&self.instance_buf, 0, slice_as_bytes(&packed_instances))?;
+        }
+
+        // 3. Upload skinned draw uniforms
+        let mut valid_skinned: Vec<usize> = Vec::with_capacity(scene.skinned.len());
+        for (idx, sk) in scene.skinned.iter().enumerate() {
+            if (sk.mesh.0 as usize) < self.skinned_meshes.len()
+                && (sk.material.0 as usize) < self.materials.len()
+            {
+                valid_skinned.push(idx);
+            }
+        }
+        if !valid_skinned.is_empty() {
+            self.ensure_skinned_capacity(device, valid_skinned.len())?;
+            let identity_cols = Mat4::IDENTITY.to_cols_array();
+            for (slot, &src_i) in valid_skinned.iter().enumerate() {
+                let sk = &scene.skinned[src_i];
+                let mut bones = [identity_cols; MAX_BONES];
+                let count = sk.bone_matrices.len().min(MAX_BONES);
+                for b in 0..count {
+                    bones[b] = sk.bone_matrices[b].to_cols_array();
+                }
+                let u = SkinnedUniform {
+                    model: sk.transform.to_cols_array(),
+                    tint: sk.color,
+                    emissive: sk.emissive,
+                    bones,
+                };
+                queue.write_buffer(
+                    &self.skinned_uniform_buf,
+                    (slot as u64) * SKINNED_UNIFORM_STRIDE,
+                    struct_as_bytes(&u),
+                )?;
+            }
+        }
+
+        // 4. Upload all 4 post-process uniform slots (bright extract, blur X, blur Y, tonemap)
+        let (bloom_w, bloom_h) = {
+            let vp = self.viewport.as_ref().unwrap();
+            (vp.bloom_w, vp.bloom_h)
+        };
+        let inv_hdr_x = 1.0 / (width as f32);
+        let inv_hdr_y = 1.0 / (height as f32);
+        let inv_bloom_x = 1.0 / (bloom_w as f32);
+        let inv_bloom_y = 1.0 / (bloom_h as f32);
+        let encode_srgb = if self.encode_srgb { 1.0 } else { 0.0 };
+        let ao_strength = scene.ao_strength.clamp(0.0, 1.0);
+        let inv_proj_cols = scene.camera.proj_matrix(aspect).inverse().to_cols_array();
+        let identity_cols = Mat4::IDENTITY.to_cols_array();
+
+        let post_bright = PostUniform {
+            texel_dir: [
+                inv_hdr_x,
+                inv_hdr_y,
+                scene.bloom_threshold.max(0.05),
+                scene.bloom_intensity.max(0.0),
+            ],
+            tone_params: [scene.exposure.max(0.01), encode_srgb, 0.25, ao_strength],
+            ao_params: [width as f32, height as f32, 1.8, 0.0],
+            inv_proj: identity_cols,
+        };
+        let post_blur_x = PostUniform {
+            texel_dir: [inv_bloom_x, 0.0, 0.0, 0.0],
+            tone_params: [1.0, 0.0, 0.0, 0.0],
+            ao_params: [bloom_w as f32, bloom_h as f32, 1.8, 0.0],
+            inv_proj: identity_cols,
+        };
+        let post_blur_y = PostUniform {
+            texel_dir: [0.0, inv_bloom_y, 0.0, 0.0],
+            tone_params: [1.0, 0.0, 0.0, 0.0],
+            ao_params: [bloom_w as f32, bloom_h as f32, 1.8, 0.0],
+            inv_proj: identity_cols,
+        };
+        let post_tonemap = PostUniform {
+            texel_dir: [
+                inv_hdr_x,
+                inv_hdr_y,
+                scene.bloom_threshold.max(0.05),
+                scene.bloom_intensity.max(0.0),
+            ],
+            tone_params: [scene.exposure.max(0.01), encode_srgb, 0.25, ao_strength],
+            ao_params: [width as f32, height as f32, 1.8, 0.0],
+            inv_proj: inv_proj_cols,
+        };
+        queue.write_buffer(&self.post_uniform_buf, 0, struct_as_bytes(&post_bright))?;
+        queue.write_buffer(
+            &self.post_uniform_buf,
+            POST_UNIFORM_STRIDE,
+            struct_as_bytes(&post_blur_x),
+        )?;
+        queue.write_buffer(
+            &self.post_uniform_buf,
+            POST_UNIFORM_STRIDE * 2,
+            struct_as_bytes(&post_blur_y),
+        )?;
+        queue.write_buffer(
+            &self.post_uniform_buf,
+            POST_UNIFORM_STRIDE * 3,
+            struct_as_bytes(&post_tonemap),
+        )?;
+
+        // -------------------------------------------------------------------
+        // PASS 1: Directional Shadow Map (4096x4096 Depth32Float, opaque + alpha-cutout)
+        // -------------------------------------------------------------------
+        {
+            let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
+                label: Some("render3d_shadow_pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+                    view: &self.shadow_view,
+                    depth_load_op: Some(LoadOp::Clear(1.0)),
+                    depth_store_op: Some(StoreOp::Store),
+                    stencil_load_op: None,
+                    stencil_store_op: None,
+                }),
+            });
+            pass.set_viewport(
+                0.0,
+                0.0,
+                SHADOW_MAP_SIZE as f32,
+                SHADOW_MAP_SIZE as f32,
+                0.0,
+                1.0,
+            );
+            pass.set_scissor_rect(0, 0, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE);
+
+            let has_static_shadows = batches.iter().any(|b| b.cast_shadow);
+            if has_static_shadows {
+                let inst_stride = std::mem::size_of::<InstanceRaw>() as u64;
+                let mut cur_state: Option<(bool, bool)> = None;
+                for batch in batches.iter() {
+                    if !batch.cast_shadow {
+                        continue;
+                    }
+                    let state = (batch.alpha_masked, batch.double_sided);
+                    if cur_state != Some(state) {
+                        let pipe = match state {
+                            (false, false) => &self.shadow_static_pipeline,
+                            (false, true) => &self.shadow_static_double_sided_pipeline,
+                            (true, false) => &self.shadow_static_alpha_pipeline,
+                            (true, true) => &self.shadow_static_alpha_double_sided_pipeline,
+                        };
+                        pass.set_pipeline(pipe);
+                        pass.set_bind_group(0, &self.shadow_frame_bg);
+                        cur_state = Some(state);
+                    }
+                    pass.set_bind_group(1, &self.materials[batch.mat_idx].bind_group);
+                    let mesh = &self.meshes[batch.mesh_idx];
+                    pass.set_vertex_buffer(0, &mesh.vertex_buf, 0);
+                    pass.set_vertex_buffer(
+                        1,
+                        &self.instance_buf,
+                        (batch.first_instance as u64) * inst_stride,
+                    );
+                    pass.set_index_buffer(&mesh.index_buf, IndexFormat::Uint32, 0);
+                    pass.draw_indexed(mesh.index_count, batch.instance_count, 0, 0, 0);
+                }
+            }
+
+            let has_skinned_shadows = valid_skinned
+                .iter()
+                .any(|&src_i| scene.skinned[src_i].cast_shadow);
+            if has_skinned_shadows {
+                let mut cur_state: Option<(bool, bool)> = None;
+                for (slot, &src_i) in valid_skinned.iter().enumerate() {
+                    let sk = &scene.skinned[src_i];
+                    if !sk.cast_shadow {
+                        continue;
+                    }
+                    let mat = &self.materials[sk.material.0 as usize];
+                    let state = (mat.alpha_masked, mat.double_sided);
+                    if cur_state != Some(state) {
+                        let pipe = match state {
+                            (false, false) => &self.shadow_skinned_pipeline,
+                            (false, true) => &self.shadow_skinned_double_sided_pipeline,
+                            (true, false) => &self.shadow_skinned_alpha_pipeline,
+                            (true, true) => &self.shadow_skinned_alpha_double_sided_pipeline,
+                        };
+                        pass.set_pipeline(pipe);
+                        pass.set_bind_group(0, &self.shadow_frame_bg);
+                        cur_state = Some(state);
+                    }
+                    pass.set_bind_group(1, &mat.bind_group);
+                    let mesh = &self.skinned_meshes[sk.mesh.0 as usize];
+                    pass.set_bind_group(2, &self.skinned_bgs[slot]);
+                    pass.set_vertex_buffer(0, &mesh.vertex_buf, 0);
+                    pass.set_index_buffer(&mesh.index_buf, IndexFormat::Uint32, 0);
+                    pass.draw_indexed(mesh.index_count, 1, 0, 0, 0);
+                }
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // PASS 2: Main HDR PBR Forward Pass (Rgba16Float + Depth32Float)
+        // -------------------------------------------------------------------
+        let vp = self.viewport.as_ref().unwrap();
+        {
+            let clear = Color::new(
+                scene.clear_color[0] as f64,
+                scene.clear_color[1] as f64,
+                scene.clear_color[2] as f64,
+                1.0,
+            );
+            let color_atts = [RenderPassColorAttachment {
+                view: &vp.hdr_view,
+                resolve_target: None,
+                load_op: LoadOp::Clear(clear),
+                store_op: StoreOp::Store,
+            }];
+            let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
+                label: Some("render3d_hdr_pbr_pass"),
+                color_attachments: &color_atts,
+                depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+                    view: &vp.depth_view,
+                    depth_load_op: Some(LoadOp::Clear(1.0)),
+                    depth_store_op: Some(StoreOp::Store),
+                    stencil_load_op: None,
+                    stencil_store_op: None,
+                }),
+            });
+            pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
+            pass.set_scissor_rect(0, 0, width, height);
+
+            // Static instanced batches
+            if !batches.is_empty() {
+                let inst_stride = std::mem::size_of::<InstanceRaw>() as u64;
+                let mut cur_double_sided: Option<bool> = None;
+                for batch in batches.iter() {
+                    if cur_double_sided != Some(batch.double_sided) {
+                        if batch.double_sided {
+                            pass.set_pipeline(&self.pbr_static_double_sided_pipeline);
+                        } else {
+                            pass.set_pipeline(&self.pbr_static_pipeline);
+                        }
+                        pass.set_bind_group(0, &self.pbr_frame_bg);
+                        cur_double_sided = Some(batch.double_sided);
+                    }
+                    let mesh = &self.meshes[batch.mesh_idx];
+                    let mat = &self.materials[batch.mat_idx];
+                    pass.set_bind_group(1, &mat.bind_group);
+                    pass.set_vertex_buffer(0, &mesh.vertex_buf, 0);
+                    pass.set_vertex_buffer(
+                        1,
+                        &self.instance_buf,
+                        (batch.first_instance as u64) * inst_stride,
+                    );
+                    pass.set_index_buffer(&mesh.index_buf, IndexFormat::Uint32, 0);
+                    pass.draw_indexed(mesh.index_count, batch.instance_count, 0, 0, 0);
+                }
+            }
+
+            // Skinned draw calls
+            if !valid_skinned.is_empty() {
+                let mut cur_double_sided: Option<bool> = None;
+                for (slot, &src_i) in valid_skinned.iter().enumerate() {
+                    let sk = &scene.skinned[src_i];
+                    let mat = &self.materials[sk.material.0 as usize];
+                    if cur_double_sided != Some(mat.double_sided) {
+                        if mat.double_sided {
+                            pass.set_pipeline(&self.pbr_skinned_double_sided_pipeline);
+                        } else {
+                            pass.set_pipeline(&self.pbr_skinned_pipeline);
+                        }
+                        pass.set_bind_group(0, &self.pbr_frame_bg);
+                        cur_double_sided = Some(mat.double_sided);
+                    }
+                    let mesh = &self.skinned_meshes[sk.mesh.0 as usize];
+                    pass.set_bind_group(1, &mat.bind_group);
+                    pass.set_bind_group(2, &self.skinned_bgs[slot]);
+                    pass.set_vertex_buffer(0, &mesh.vertex_buf, 0);
+                    pass.set_index_buffer(&mesh.index_buf, IndexFormat::Uint32, 0);
+                    pass.draw_indexed(mesh.index_count, 1, 0, 0, 0);
+                }
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // PASS 3: Bright-Pass Threshold Extract (Full HDR -> Quarter-Res Bloom A)
+        // -------------------------------------------------------------------
+        {
+            let atts = [RenderPassColorAttachment {
+                view: &vp.bloom_a_view,
+                resolve_target: None,
+                load_op: LoadOp::Clear(Color::BLACK),
+                store_op: StoreOp::Store,
+            }];
+            let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
+                label: Some("render3d_bloom_extract"),
+                color_attachments: &atts,
+                depth_stencil_attachment: None,
+            });
+            pass.set_viewport(0.0, 0.0, vp.bloom_w as f32, vp.bloom_h as f32, 0.0, 1.0);
+            pass.set_scissor_rect(0, 0, vp.bloom_w, vp.bloom_h);
+            pass.set_pipeline(&self.bright_pipeline);
+            pass.set_bind_group(0, &vp.bright_bg);
+            pass.draw(3, 1, 0, 0);
+        }
+
+        // -------------------------------------------------------------------
+        // PASS 4: Separable Gaussian Blur X (Bloom A -> Bloom B)
+        // -------------------------------------------------------------------
+        {
+            let atts = [RenderPassColorAttachment {
+                view: &vp.bloom_b_view,
+                resolve_target: None,
+                load_op: LoadOp::Clear(Color::BLACK),
+                store_op: StoreOp::Store,
+            }];
+            let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
+                label: Some("render3d_bloom_blur_x"),
+                color_attachments: &atts,
+                depth_stencil_attachment: None,
+            });
+            pass.set_viewport(0.0, 0.0, vp.bloom_w as f32, vp.bloom_h as f32, 0.0, 1.0);
+            pass.set_scissor_rect(0, 0, vp.bloom_w, vp.bloom_h);
+            pass.set_pipeline(&self.blur_pipeline);
+            pass.set_bind_group(0, &vp.blur_x_bg);
+            pass.draw(3, 1, 0, 0);
+        }
+
+        // -------------------------------------------------------------------
+        // PASS 5: Separable Gaussian Blur Y (Bloom B -> Bloom A)
+        // -------------------------------------------------------------------
+        {
+            let atts = [RenderPassColorAttachment {
+                view: &vp.bloom_a_view,
+                resolve_target: None,
+                load_op: LoadOp::Clear(Color::BLACK),
+                store_op: StoreOp::Store,
+            }];
+            let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
+                label: Some("render3d_bloom_blur_y"),
+                color_attachments: &atts,
+                depth_stencil_attachment: None,
+            });
+            pass.set_viewport(0.0, 0.0, vp.bloom_w as f32, vp.bloom_h as f32, 0.0, 1.0);
+            pass.set_scissor_rect(0, 0, vp.bloom_w, vp.bloom_h);
+            pass.set_pipeline(&self.blur_pipeline);
+            pass.set_bind_group(0, &vp.blur_y_bg);
+            pass.draw(3, 1, 0, 0);
+        }
+
+        // -------------------------------------------------------------------
+        // PASS 6: ACES Filmic Tonemap + sRGB Composite -> Caller Output Target
+        // -------------------------------------------------------------------
+        {
+            let atts = [RenderPassColorAttachment {
+                view: out_view,
+                resolve_target: None,
+                load_op: LoadOp::Clear(Color::BLACK),
+                store_op: StoreOp::Store,
+            }];
+            let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
+                label: Some("render3d_tonemap_pass"),
+                color_attachments: &atts,
+                depth_stencil_attachment: None,
+            });
+            pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
+            pass.set_scissor_rect(0, 0, width, height);
+            pass.set_pipeline(&self.tonemap_pipeline);
+            pass.set_bind_group(0, &vp.tonemap_bg);
+            pass.draw(3, 1, 0, 0);
+        }
+
+        Ok(())
+    }
+
+    fn ensure_instance_capacity(&mut self, device: &Device, needed: usize) -> GpuResult<()> {
+        if needed <= self.instance_capacity {
+            return Ok(());
+        }
+        let mut cap = self.instance_capacity.max(64);
+        while cap < needed {
+            cap *= 2;
+        }
+        self.instance_buf = device.create_buffer(&BufferDescriptor {
+            label: Some("render3d_instance_buf"),
+            size: (cap * std::mem::size_of::<InstanceRaw>()) as u64,
+            usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })?;
+        self.instance_capacity = cap;
+        Ok(())
+    }
+
+    fn ensure_skinned_capacity(&mut self, device: &Device, needed: usize) -> GpuResult<()> {
+        if needed <= self.skinned_capacity {
+            return Ok(());
+        }
+        let mut cap = self.skinned_capacity.max(8);
+        while cap < needed {
+            cap *= 2;
+        }
+        self.skinned_uniform_buf = device.create_buffer(&BufferDescriptor {
+            label: Some("render3d_skinned_uniform_buf"),
+            size: (cap as u64) * SKINNED_UNIFORM_STRIDE,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })?;
+        self.skinned_bgs =
+            build_skinned_bind_groups(device, &self.skin_bgl, &self.skinned_uniform_buf, cap)?;
+        self.skinned_capacity = cap;
+        Ok(())
+    }
+
+    fn ensure_viewport_targets(
+        &mut self,
+        device: &Device,
+        width: u32,
+        height: u32,
+    ) -> GpuResult<()> {
+        if let Some(ref vp) = self.viewport {
+            if vp.width == width && vp.height == height {
+                return Ok(());
+            }
+        }
+
+        let bloom_w = (width / 4).max(1);
+        let bloom_h = (height / 4).max(1);
+
+        let hdr_tex = device.create_texture(&TextureDescriptor {
+            label: Some("render3d_hdr_color"),
+            size: Extent3d::d2(width, height),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba16Float,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+        })?;
+        let hdr_view = hdr_tex.create_view(&TextureViewDescriptor::default())?;
+
+        let depth_tex = device.create_texture(&TextureDescriptor {
+            label: Some("render3d_depth"),
+            size: Extent3d::d2(width, height),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Depth32Float,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+        })?;
+        let depth_view = depth_tex.create_view(&TextureViewDescriptor::default())?;
+
+        let bloom_a_tex = device.create_texture(&TextureDescriptor {
+            label: Some("render3d_bloom_a"),
+            size: Extent3d::d2(bloom_w, bloom_h),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba16Float,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+        })?;
+        let bloom_a_view = bloom_a_tex.create_view(&TextureViewDescriptor::default())?;
+
+        let bloom_b_tex = device.create_texture(&TextureDescriptor {
+            label: Some("render3d_bloom_b"),
+            size: Extent3d::d2(bloom_w, bloom_h),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba16Float,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+        })?;
+        let bloom_b_view = bloom_b_tex.create_view(&TextureViewDescriptor::default())?;
+
+        let bright_bg = make_post_bind_group(
+            device,
+            &self.post_bgl,
+            &self.post_uniform_buf,
+            0,
+            PostBindViews {
+                src: &hdr_view,
+                aux: &self.dummy_black_view,
+                depth: &self.dummy_black_view,
+                sampler: &self.post_sampler,
+            },
+            "render3d_bright_bg",
+        )?;
+        let blur_x_bg = make_post_bind_group(
+            device,
+            &self.post_bgl,
+            &self.post_uniform_buf,
+            POST_UNIFORM_STRIDE,
+            PostBindViews {
+                src: &bloom_a_view,
+                aux: &self.dummy_black_view,
+                depth: &self.dummy_black_view,
+                sampler: &self.post_sampler,
+            },
+            "render3d_blur_x_bg",
+        )?;
+        let blur_y_bg = make_post_bind_group(
+            device,
+            &self.post_bgl,
+            &self.post_uniform_buf,
+            POST_UNIFORM_STRIDE * 2,
+            PostBindViews {
+                src: &bloom_b_view,
+                aux: &self.dummy_black_view,
+                depth: &self.dummy_black_view,
+                sampler: &self.post_sampler,
+            },
+            "render3d_blur_y_bg",
+        )?;
+        let tonemap_bg = make_post_bind_group(
+            device,
+            &self.post_bgl,
+            &self.post_uniform_buf,
+            POST_UNIFORM_STRIDE * 3,
+            PostBindViews {
+                src: &hdr_view,
+                aux: &bloom_a_view,
+                depth: &depth_view,
+                sampler: &self.post_sampler,
+            },
+            "render3d_tonemap_bg",
+        )?;
+
+        self.viewport = Some(ViewportTargets {
+            width,
+            height,
+            bloom_w,
+            bloom_h,
+            _hdr_tex: hdr_tex,
+            hdr_view,
+            _depth_tex: depth_tex,
+            depth_view,
+            _bloom_a_tex: bloom_a_tex,
+            bloom_a_view,
+            _bloom_b_tex: bloom_b_tex,
+            bloom_b_view,
+            bright_bg,
+            blur_x_bg,
+            blur_y_bg,
+            tonemap_bg,
+        });
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn build_skinned_bind_groups(
+    device: &Device,
+    layout: &BindGroupLayout,
+    buffer: &Buffer,
+    count: usize,
+) -> GpuResult<Vec<BindGroup>> {
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let bg = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("render3d_skin_bg"),
+            layout,
+            entries: &[BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::Buffer {
+                    buffer,
+                    offset: (i as u64) * SKINNED_UNIFORM_STRIDE,
+                    size: Some(SKINNED_UNIFORM_STRIDE),
+                },
+            }],
+        })?;
+        out.push(bg);
+    }
+    Ok(out)
+}
+
+struct PostBindViews<'a> {
+    src: &'a TextureView,
+    aux: &'a TextureView,
+    depth: &'a TextureView,
+    sampler: &'a Sampler,
+}
+
+fn make_post_bind_group(
+    device: &Device,
+    layout: &BindGroupLayout,
+    uniform_buf: &Buffer,
+    uniform_offset: u64,
+    views: PostBindViews<'_>,
+    label: &str,
+) -> GpuResult<BindGroup> {
+    device.create_bind_group(&BindGroupDescriptor {
+        label: Some(label),
+        layout,
+        entries: &[
+            BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::Buffer {
+                    buffer: uniform_buf,
+                    offset: uniform_offset,
+                    size: Some(POST_UNIFORM_STRIDE),
+                },
+            },
+            BindGroupEntry {
+                binding: 1,
+                resource: BindingResource::TextureView(views.src),
+            },
+            BindGroupEntry {
+                binding: 2,
+                resource: BindingResource::TextureView(views.aux),
+            },
+            BindGroupEntry {
+                binding: 3,
+                resource: BindingResource::Sampler(views.sampler),
+            },
+            BindGroupEntry {
+                binding: 4,
+                resource: BindingResource::TextureView(views.depth),
+            },
+        ],
+    })
+}
+
+fn compute_shadow_view_proj(target: Vec3, sun_dir: Vec3, shadow_radius: f32) -> Mat4 {
+    let r = shadow_radius.max(1.0);
+    let up = if sun_dir.y.abs() > 0.98 {
+        Vec3::Z
+    } else {
+        Vec3::Y
+    };
+    let light_eye = target + sun_dir * (r * 2.5);
+    let view = Mat4::look_at_rh(light_eye, target, up);
+    let proj = Mat4::orthographic_rh(-r, r, -r, r, 0.5, r * 6.0);
+    let vp = proj * view;
+
+    // Snap world origin to shadow map texel centers to eliminate shadow edge shimmer when panning.
+    let origin_clip = vp.mul_vec4(Vec4::new(0.0, 0.0, 0.0, 1.0));
+    let half_texels = (SHADOW_MAP_SIZE as f32) * 0.5;
+    let sx = origin_clip.x * half_texels;
+    let sy = origin_clip.y * half_texels;
+    let dx = (sx.round() - sx) / half_texels;
+    let dy = (sy.round() - sy) / half_texels;
+
+    Mat4::from_translation(Vec3::new(dx, dy, 0.0)) * vp
+}
+
+fn triangulate_primitive_indices(prim: &gltf::GltfPrimitive) -> Vec<u32> {
+    let raw: Vec<u32> = if !prim.indices.is_empty() {
+        prim.indices.clone()
+    } else {
+        (0..prim.positions.len() as u32).collect()
+    };
+
+    match prim.mode {
+        PrimitiveMode::Triangles => {
+            let usable = (raw.len() / 3) * 3;
+            raw[..usable].to_vec()
+        }
+        PrimitiveMode::TriangleStrip => {
+            if raw.len() < 3 {
+                return Vec::new();
+            }
+            let mut out = Vec::with_capacity((raw.len() - 2) * 3);
+            for i in 0..(raw.len() - 2) {
+                if i % 2 == 0 {
+                    out.push(raw[i]);
+                    out.push(raw[i + 1]);
+                    out.push(raw[i + 2]);
+                } else {
+                    out.push(raw[i + 1]);
+                    out.push(raw[i]);
+                    out.push(raw[i + 2]);
+                }
+            }
+            out
+        }
+        PrimitiveMode::TriangleFan => {
+            if raw.len() < 3 {
+                return Vec::new();
+            }
+            let mut out = Vec::with_capacity((raw.len() - 2) * 3);
+            for i in 1..(raw.len() - 1) {
+                out.push(raw[0]);
+                out.push(raw[i]);
+                out.push(raw[i + 1]);
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
+}

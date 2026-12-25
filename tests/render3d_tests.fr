@@ -1,0 +1,1014 @@
+use std::path::Path;
+
+use anim3d::{
+    Camera3d, Joint, MeshData, Skeleton, SkinnedMeshData, SkinnedVertex3d, bevel_box, box_mesh,
+    capsule, cylinder, octagonal_turret_base, plane_grid, uv_sphere,
+};
+use gltf::{GlbBuilder, GltfMaterial, GltfNode, GltfPrimitive, load_glb};
+use gpu::{
+    Backends, BufferDescriptor, BufferUsages, CommandEncoderDescriptor, Device, DeviceDescriptor,
+    Extent3d, Instance, Origin3d, Queue, RequestAdapterOptions, TexelCopyBufferInfo,
+    TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect, TextureDescriptor,
+    TextureDimension, TextureFormat, TextureUsages, TextureViewDescriptor,
+};
+use image::{ColorType, Image, ImageFormat};
+use math::{Mat4, Quat, Vec3};
+use render3d::{Instance3d, Light3d, Material3d, Render3d, Scene3d, SkinnedDraw3d};
+
+fn try_request_gpu() -> Option<(Device, Queue)> {
+    let instance = Instance::new(Backends::PRIMARY);
+    let require = std::env::var("FERO_GPU_REQUIRE_DEVICE").is_ok();
+    let adapter = match instance.request_adapter(&RequestAdapterOptions::default()) {
+        Ok(a) => a,
+        Err(e) => {
+            if require {
+                panic!(
+                    "FERO_GPU_REQUIRE_DEVICE is set, but request_adapter failed: {}",
+                    e
+                );
+            }
+            return None;
+        }
+    };
+    match adapter.request_device(&DeviceDescriptor::default()) {
+        Ok(pair) => Some(pair),
+        Err(e) => {
+            if require {
+                panic!(
+                    "FERO_GPU_REQUIRE_DEVICE is set, but request_device failed: {}",
+                    e
+                );
+            }
+            None
+        }
+    }
+}
+
+/// Generates a procedural sci-fi metal deck plate albedo + subtle panel grid RGBA8 texture.
+fn make_deck_albedo_rgba(size: u32) -> Vec<u8> {
+    let mut data = vec![0u8; (size * size * 4) as usize];
+    for y in 0..size {
+        for x in 0..size {
+            let seam = x < 3
+                || y < 3
+                || (x >= size / 2 - 1 && x <= size / 2 + 1)
+                || (y >= size / 2 - 1 && y <= size / 2 + 1);
+            let corner_bolt = ((x % (size / 2)) == 7 || (x % (size / 2)) == size / 2 - 8)
+                && ((y % (size / 2)) == 7 || (y % (size / 2)) == size / 2 - 8);
+            let checker = ((x / 16) + (y / 16)) % 2 == 0;
+            let (r, g, b) = if seam {
+                (44u8, 52u8, 64u8)
+            } else if corner_bolt {
+                (170u8, 184u8, 200u8)
+            } else if checker {
+                (108u8, 118u8, 134u8)
+            } else {
+                (94u8, 104u8, 120u8)
+            };
+            let idx = ((y * size + x) * 4) as usize;
+            data[idx] = r;
+            data[idx + 1] = g;
+            data[idx + 2] = b;
+            data[idx + 3] = 255;
+        }
+    }
+    data
+}
+
+/// Generates a matching tangent-space normal map with recessed panel bevels.
+fn make_deck_normal_rgba(size: u32) -> Vec<u8> {
+    let mut data = vec![0u8; (size * size * 4) as usize];
+    for y in 0..size {
+        for x in 0..size {
+            let mut nx = 0.0f32;
+            let mut ny = 0.0f32;
+            if x == 3 || x == size / 2 + 2 {
+                nx = 0.45;
+            } else if x == size - 1 || x == size / 2 - 2 {
+                nx = -0.45;
+            }
+            if y == 3 || y == size / 2 + 2 {
+                ny = 0.45;
+            } else if y == size - 1 || y == size / 2 - 2 {
+                ny = -0.45;
+            }
+            let nz = (1.0 - nx * nx - ny * ny).max(0.1).sqrt();
+            let idx = ((y * size + x) * 4) as usize;
+            data[idx] = ((nx * 0.5 + 0.5) * 255.0) as u8;
+            data[idx + 1] = ((ny * 0.5 + 0.5) * 255.0) as u8;
+            data[idx + 2] = ((nz * 0.5 + 0.5) * 255.0) as u8;
+            data[idx + 3] = 255;
+        }
+    }
+    data
+}
+
+/// Generates a matching glTF ORM texture (R = baked AO, G = roughness, B = metallic) for the
+/// sci-fi deck: darker AO in seams, glossy wet center panels, metallic bolts.
+fn make_deck_orm_rgba(size: u32) -> Vec<u8> {
+    let mut data = vec![0u8; (size * size * 4) as usize];
+    for y in 0..size {
+        for x in 0..size {
+            let seam = x < 3
+                || y < 3
+                || (x >= size / 2 - 1 && x <= size / 2 + 1)
+                || (y >= size / 2 - 1 && y <= size / 2 + 1);
+            let corner_bolt = ((x % (size / 2)) == 7 || (x % (size / 2)) == size / 2 - 8)
+                && ((y % (size / 2)) == 7 || (y % (size / 2)) == size / 2 - 8);
+            let (ao, rough, metal) = if seam {
+                (110u8, 220u8, 40u8)
+            } else if corner_bolt {
+                (255u8, 55u8, 240u8)
+            } else {
+                (245u8, 130u8, 85u8)
+            };
+            let idx = ((y * size + x) * 4) as usize;
+            data[idx] = ao;
+            data[idx + 1] = rough;
+            data[idx + 2] = metal;
+            data[idx + 3] = 255;
+        }
+    }
+    data
+}
+
+/// Generates an alpha-cutout alien fern / broad-leaf frond texture with glossy central veins.
+fn make_foliage_card_rgba(size: u32) -> Vec<u8> {
+    let mut data = vec![0u8; (size * size * 4) as usize];
+    let half = (size as f32) * 0.5;
+    for y in 0..size {
+        for x in 0..size {
+            let nx = (x as f32 - half) / half;
+            let ny = (y as f32) / (size as f32);
+            let lobe = 0.72 * (1.0 - (ny - 0.52).abs() * 1.55).clamp(0.0, 1.0)
+                + 0.12 * (ny * 28.0).sin().abs();
+            let inside = nx.abs() < lobe && ny > 0.04 && ny < 0.96;
+            let rib = (1.0 - (nx.abs() * 10.0)).clamp(0.0, 1.0);
+            let idx = ((y * size + x) * 4) as usize;
+            data[idx] = (34.0 + rib * 38.0) as u8;
+            data[idx + 1] = (118.0 + rib * 56.0 + (1.0 - ny) * 28.0).min(255.0) as u8;
+            data[idx + 2] = (32.0 + rib * 22.0) as u8;
+            data[idx + 3] = if inside { 255 } else { 0 };
+        }
+    }
+    data
+}
+
+/// Generates a high-frequency wet mud micro-relief tangent-space normal map.
+fn make_wet_mud_normal_rgba(size: u32) -> Vec<u8> {
+    let mut data = vec![0u8; (size * size * 4) as usize];
+    for y in 0..size {
+        for x in 0..size {
+            let u = (x as f32 / size as f32) * std::f32::consts::TAU;
+            let v = (y as f32 / size as f32) * std::f32::consts::TAU;
+            let nx = (u * 5.0 + (v * 3.0).sin()).cos() * 0.38 + (u * 11.0 - v * 7.0).sin() * 0.22;
+            let ny = (v * 6.0 + (u * 4.0).cos()).sin() * 0.38 + (u * 9.0 + v * 13.0).cos() * 0.22;
+            let nz = (1.0 - nx * nx - ny * ny).max(0.15).sqrt();
+            let idx = ((y * size + x) * 4) as usize;
+            data[idx] = ((nx * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8;
+            data[idx + 1] = ((ny * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8;
+            data[idx + 2] = ((nz * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8;
+            data[idx + 3] = 255;
+        }
+    }
+    data
+}
+
+/// Builds a two-bone articulated procedural sci-fi beacon/crate `.glb` asset via `GlbBuilder`
+/// with an embedded PNG stripe texture and PBR metallic-roughness material.
+fn build_glb_cargo_beacon() -> Vec<u8> {
+    let mut tex = vec![0u8; 32 * 32 * 4];
+    for y in 0..32u32 {
+        for x in 0..32u32 {
+            let hazard = ((x + y) / 4) % 2 == 0 && (y < 6 || y >= 26);
+            let (r, g, b) = if hazard {
+                (235u8, 175u8, 35u8)
+            } else if y < 6 || y >= 26 {
+                (38u8, 40u8, 46u8)
+            } else {
+                (198u8, 132u8, 48u8)
+            };
+            let idx = ((y * 32 + x) * 4) as usize;
+            tex[idx] = r;
+            tex[idx + 1] = g;
+            tex[idx + 2] = b;
+            tex[idx + 3] = 255;
+        }
+    }
+
+    let mesh = bevel_box(1.7, 1.5, 1.7, 0.14);
+    let positions: Vec<[f32; 3]> = mesh.vertices.iter().map(|v| v.pos).collect();
+    let normals: Vec<[f32; 3]> = mesh.vertices.iter().map(|v| v.normal).collect();
+    let tangents: Vec<[f32; 4]> = mesh.vertices.iter().map(|v| v.tangent).collect();
+    let uvs: Vec<[f32; 2]> = mesh.vertices.iter().map(|v| v.uv).collect();
+
+    let mut builder = GlbBuilder::new();
+    let img_idx = builder
+        .add_image_rgba(Some("hazard_crate".to_string()), 32, 32, &tex)
+        .unwrap();
+    let mat_idx = builder.add_material(GltfMaterial {
+        name: Some("CargoAlloy".to_string()),
+        base_color_factor: [1.0, 1.0, 1.0, 1.0],
+        metallic_factor: 0.45,
+        roughness_factor: 0.42,
+        base_color_tex: Some(img_idx),
+        ..GltfMaterial::default()
+    });
+    let mesh_idx = builder.add_primitive_mesh(
+        Some("CargoCrate".to_string()),
+        GltfPrimitive {
+            positions,
+            normals,
+            tangents,
+            uvs,
+            indices: mesh.indices,
+            material: Some(mat_idx),
+            ..GltfPrimitive::default()
+        },
+    );
+    builder.add_node(GltfNode {
+        name: Some("CargoCrateNode".to_string()),
+        mesh: Some(mesh_idx),
+        translation: [0.0, 0.75, 0.0],
+        ..GltfNode::default()
+    });
+    builder.build().unwrap()
+}
+
+/// Builds a two-joint articulated skinned droid mesh + skeleton to exercise the GPU skinning path.
+fn build_skinned_droid() -> (SkinnedMeshData, Skeleton) {
+    let mut torso = capsule(0.32, 0.7, 16);
+    torso.transform(Mat4::from_translation(Vec3::new(0.0, 0.7, 0.0)));
+    let mut head = bevel_box(0.55, 0.38, 0.48, 0.06);
+    head.transform(Mat4::from_translation(Vec3::new(0.0, 1.45, 0.0)));
+
+    let mut skinned = SkinnedMeshData::new();
+    let torso_sk = SkinnedMeshData::from_mesh(torso, [0, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]);
+    let head_sk = SkinnedMeshData::from_mesh(head, [1, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]);
+    skinned.append(&torso_sk);
+    skinned.append(&head_sk);
+
+    // Also add a shoulder antenna influenced 50/50 by joint 0 & joint 1.
+    let mut fin: MeshData = box_mesh(0.12, 0.42, 0.12);
+    fin.transform(Mat4::from_translation(Vec3::new(0.36, 1.2, 0.0)));
+    let base = skinned.vertices.len() as u32;
+    for v in fin.vertices.iter() {
+        skinned.vertices.push(SkinnedVertex3d::from_vertex(
+            *v,
+            [0, 1, 0, 0],
+            [0.5, 0.5, 0.0, 0.0],
+        ));
+    }
+    for &idx in fin.indices.iter() {
+        skinned.indices.push(base + idx);
+    }
+
+    let mut skel = Skeleton::new(
+        vec![
+        Joint::new("root", None, Vec3::ZERO, Quat::IDENTITY, Vec3::ONE),
+        Joint::new(
+            "head",
+            Some(0),
+            Vec3::new(0.0, 1.15, 0.0),
+            Quat::IDENTITY,
+            Vec3::ONE,
+        ),
+    ],
+    );
+    skel.compute_inverse_binds();
+    (skinned, skel)
+}
+
+#[test]
+fn scene_and_material_defaults_are_well_formed() {
+    let cam = Camera3d::tactical_perspective(Vec3::ZERO, 20.0);
+    let scene = Scene3d::new(cam);
+    assert!(scene.sun_dir.length() > 0.99);
+    assert!(scene.shadow_radius > 0.0);
+    assert!(scene.bloom_threshold > 0.0);
+
+    let m_matte = Material3d::matte([0.5, 0.4, 0.3]);
+    assert_eq!(m_matte.metallic, 0.0);
+    let m_metal = Material3d::metal([0.8, 0.85, 0.9], 0.25);
+    assert!(m_metal.metallic > 0.8);
+    let m_emit = Material3d::emissive([0.1, 0.9, 1.0], 4.0);
+    assert!(m_emit.emissive[2] >= 3.9);
+
+    let spot = Light3d::spot(
+        Vec3::new(0.0, 5.0, 0.0),
+        Vec3::NEG_Y,
+        [1.0, 0.8, 0.5],
+        6.0,
+        15.0,
+        0.2,
+        0.5,
+    );
+    assert!(spot.range >= 14.9);
+}
+
+#[test]
+fn gpu_render3d_scifi_scene_shadows_bloom_and_gltf() {
+    let Some((device, queue)) = try_request_gpu() else {
+        return;
+    };
+
+    let width = 640u32;
+    let height = 360u32;
+
+    assert_eq!(render3d::SHADOW_MAP_SIZE, 4096);
+    let mut renderer = Render3d::new(&device, &queue, TextureFormat::Rgba8Unorm).unwrap();
+
+    // 1. Upload procedural PBR textures with mipmaps
+    let deck_albedo = renderer
+        .upload_texture_rgba8(64, 64, &make_deck_albedo_rgba(64))
+        .unwrap();
+    let deck_normal = renderer
+        .upload_texture_rgba8_linear(64, 64, &make_deck_normal_rgba(64))
+        .unwrap();
+    let deck_orm = renderer
+        .upload_texture_rgba8_linear(64, 64, &make_deck_orm_rgba(64))
+        .unwrap();
+    let foliage_tex = renderer
+        .upload_texture_rgba8(64, 64, &make_foliage_card_rgba(64))
+        .unwrap();
+
+    // 2. Upload procedural PBR materials
+    let mat_deck = renderer
+        .upload_material(&Material3d {
+            base_color: [0.85, 0.90, 0.96, 1.0],
+            metallic: 0.45,
+            roughness: 0.62,
+            normal_scale: 1.2,
+            albedo_tex: Some(deck_albedo),
+            normal_tex: Some(deck_normal),
+            mr_tex: Some(deck_orm),
+            ..Material3d::default()
+        })
+        .unwrap();
+    let mat_foliage = renderer
+        .upload_material(
+            &Material3d {
+                base_color: [1.0, 1.0, 1.0, 1.0],
+                metallic: 0.0,
+                roughness: 0.28,
+                albedo_tex: Some(foliage_tex),
+                ..Material3d::default()
+            }
+            .with_alpha_cutoff(0.45)
+            .with_double_sided(true),
+        )
+        .unwrap();
+
+    let mat_armor = renderer
+        .upload_material(&Material3d::metal([0.52, 0.60, 0.72], 0.34))
+        .unwrap();
+    let mat_turret = renderer
+        .upload_material(&Material3d::metal([0.34, 0.42, 0.52], 0.40))
+        .unwrap();
+    let mat_crystal = renderer
+        .upload_material(&Material3d::emissive([0.15, 0.88, 1.0], 5.5))
+        .unwrap();
+    let mat_beacon_red = renderer
+        .upload_material(&Material3d::emissive([1.0, 0.28, 0.12], 4.5))
+        .unwrap();
+    let mat_droid = renderer
+        .upload_material(&Material3d::metal([0.78, 0.84, 0.90], 0.28))
+        .unwrap();
+
+    // 3. Upload procedural meshes
+    let mut ground_mesh = plane_grid(26.0, 26.0, 13, 13);
+    for v in ground_mesh.vertices.iter_mut() {
+        v.uv[0] *= 8.0;
+        v.uv[1] *= 8.0;
+    }
+    ground_mesh.compute_tangents();
+    let h_ground = renderer.upload_mesh(&ground_mesh).unwrap();
+
+    let h_monolith = renderer
+        .upload_mesh(&bevel_box(2.6, 4.4, 2.2, 0.18))
+        .unwrap();
+    let h_turret_base = renderer
+        .upload_mesh(&octagonal_turret_base(1.45, 0.75))
+        .unwrap();
+    let h_barrel = renderer
+        .upload_mesh(&cylinder(0.18, 0.15, 1.9, 16))
+        .unwrap();
+    let h_crystal = renderer.upload_mesh(&cylinder(0.55, 0.05, 2.2, 6)).unwrap();
+    let h_orb = renderer.upload_mesh(&uv_sphere(0.32, 16, 12)).unwrap();
+    let h_leaf = renderer.upload_mesh(&box_mesh(1.35, 1.45, 0.03)).unwrap();
+
+    // 4. Round-trip a procedural .glb asset via GlbBuilder -> load_glb -> upload_gltf_doc
+    let glb_bytes = build_glb_cargo_beacon();
+    let gltf_doc = load_glb(&glb_bytes).unwrap();
+    let loaded_crate = renderer.upload_gltf_doc(&gltf_doc).unwrap();
+    assert_eq!(loaded_crate.meshes.len(), 1);
+    assert_eq!(loaded_crate.textures.len(), 1);
+
+    // 5. Upload skinned droid
+    let (droid_mesh, droid_skel) = build_skinned_droid();
+    let h_droid = renderer.upload_skinned_mesh(&droid_mesh).unwrap();
+    let mut pose = droid_skel.rest_pose();
+    pose.local_r[1] = Quat::from_rotation_y(0.55) * Quat::from_rotation_x(-0.18);
+    let droid_bones = droid_skel.skin_matrices(&pose);
+
+    // 6. Compose 3/4 tactical sci-fi scene
+    let mut cam = Camera3d::tactical_perspective(Vec3::new(0.0, 0.8, 0.0), 19.5);
+    cam.pitch_rad = 42.0f32.to_radians();
+    cam.yaw_rad = 28.0f32.to_radians();
+
+    let mut scene = Scene3d::new(cam);
+    scene.sun_dir = Vec3::new(0.62, 0.72, 0.32).normalize();
+    scene.sun_color = [1.0, 0.94, 0.84];
+    scene.sun_intensity = 3.5;
+    scene.sky_ambient = [0.14, 0.24, 0.42];
+    scene.ground_ambient = [0.11, 0.09, 0.08];
+    scene.fog_color = [0.05, 0.08, 0.14];
+    scene.fog_density = 0.004;
+    scene.shadow_radius = 16.0;
+    scene.ao_strength = 0.65;
+    scene.bloom_threshold = 1.35;
+    scene.bloom_intensity = 0.32;
+    scene.clear_color = [0.04, 0.07, 0.13];
+
+    // Deck floor (does not need to cast shadow onto itself, receives crisp shadows)
+    scene.add_instance(Instance3d::new(h_ground, mat_deck, Mat4::IDENTITY).with_cast_shadow(false));
+
+    // Tall armored command monolith casting a bold directional shadow toward (-X, -Z)
+    scene.add_instance(Instance3d::new(
+        h_monolith,
+        mat_armor,
+        Mat4::from_translation(Vec3::new(0.8, 2.2, 0.4)),
+    ));
+
+    // Glowing roof beacon orb on top of monolith
+    scene.add_instance(Instance3d::new(
+        h_orb,
+        mat_beacon_red,
+        Mat4::from_translation(Vec3::new(0.8, 4.75, 0.4)),
+    ));
+
+    // Octagonal sci-fi turret + tilted barrel
+    scene.add_instance(Instance3d::new(
+        h_turret_base,
+        mat_turret,
+        Mat4::from_translation(Vec3::new(-4.0, 0.38, 2.2)),
+    ));
+    let barrel_xf =
+        Mat4::from_translation(Vec3::new(-3.4, 1.05, 2.2)) * Mat4::from_rotation_z(-1.35);
+    scene.add_instance(Instance3d::new(h_barrel, mat_armor, barrel_xf));
+
+    // Glowing cyan energy crystal + dynamic cyan point light
+    let crystal_pos = Vec3::new(4.2, 1.1, 1.6);
+    scene.add_instance(
+        Instance3d::new(
+            h_crystal,
+            mat_crystal,
+            Mat4::from_translation(crystal_pos) * Mat4::from_rotation_y(0.4),
+        )
+        .with_emissive([0.05, 0.5, 0.7, 1.5]),
+    );
+    scene.add_light(Light3d::point(
+        Vec3::new(4.2, 2.0, 1.6),
+        [0.15, 0.92, 1.0],
+        18.0,
+        10.0,
+    ));
+
+    // Warm amber spotlight sweeping across the glTF cargo crate
+    scene.add_light(Light3d::spot(
+        Vec3::new(-1.5, 5.5, 4.5),
+        Vec3::new(-0.3, -1.0, -0.45),
+        [1.0, 0.68, 0.25],
+        24.0,
+        14.0,
+        0.22,
+        0.55,
+    ));
+
+    // Spawn round-tripped glTF cargo crates (hardware-instanced!)
+    scene.add_loaded_gltf(
+        &loaded_crate,
+        Mat4::from_translation(Vec3::new(-2.4, 0.0, -2.0)) * Mat4::from_rotation_y(0.35),
+    );
+    scene.add_loaded_gltf(
+        &loaded_crate,
+        Mat4::from_translation(Vec3::new(3.2, 0.0, -2.6)) * Mat4::from_rotation_y(-0.5),
+    );
+
+    // Crossed alpha-cutout glossy alien rosette / fern cards casting real organic shadows
+    for angle in [0.25f32, 1.30, 2.35] {
+        let leaf_xf = Mat4::from_translation(Vec3::new(-3.2, 0.72, 4.4))
+            * Mat4::from_rotation_y(angle)
+            * Mat4::from_rotation_x(0.28);
+        scene.add_instance(Instance3d::new(h_leaf, mat_foliage, leaf_xf));
+    }
+
+    // Spawn articulated skinned scout droid
+    scene.add_skinned(
+        SkinnedDraw3d::new(
+            h_droid,
+            mat_droid,
+            Mat4::from_translation(Vec3::new(0.4, 0.0, 3.6)) * Mat4::from_rotation_y(-0.4),
+            droid_bones,
+        )
+        .with_emissive([0.0, 0.15, 0.22, 0.8]),
+    );
+
+    // 7. Create offscreen render target & readback buffer
+    let out_tex = device
+        .create_texture(&TextureDescriptor {
+            label: Some("render3d_test_out"),
+            size: Extent3d::d2(width, height),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        })
+        .unwrap();
+    let out_view = out_tex
+        .create_view(&TextureViewDescriptor::default())
+        .unwrap();
+
+    let byte_len = (width * height * 4) as u64;
+    let readback = device
+        .create_buffer(&BufferDescriptor {
+            label: Some("render3d_test_rb"),
+            size: byte_len,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    renderer
+        .render(&device, &queue, &mut enc, &out_view, width, height, &scene)
+        .unwrap();
+    enc.copy_texture_to_buffer(
+        TexelCopyTextureInfo {
+            texture: &out_tex,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+            aspect: TextureAspect::All,
+        },
+        TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+        },
+        Extent3d::d2(width, height),
+    );
+    queue.submit(vec![enc.finish()]).unwrap();
+
+    let pixels = readback.read_blocking(&device, 0, byte_len).unwrap();
+    assert_eq!(pixels.len(), (width * height * 4) as usize);
+
+    // 8. Save preview PNG artifact
+    let out_path = Path::new(
+        r"C:\Users\scott\.gemini\antigravity-cli\brain\a726fea4-e8a3-4676-a29d-44bf72785285\scratch\render3d_test.png",
+    );
+    if let Some(parent) = out_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let img = Image::from_raw(width, height, ColorType::Rgba8, pixels.clone()).unwrap();
+    let png_bytes = img.encode(ImageFormat::Png).unwrap();
+    std::fs::write(out_path, &png_bytes).unwrap();
+    assert!(out_path.exists());
+
+    // 9. Assert rich non-black color variance across the rendered frame
+    let pixel_count = (width * height) as usize;
+    let mut sum_luma = 0.0f64;
+    let mut sum_luma2 = 0.0f64;
+    let mut bright_cyan_pixels = 0usize;
+    let mut non_black_pixels = 0usize;
+    for i in 0..pixel_count {
+        let r = pixels[i * 4] as f64;
+        let g = pixels[i * 4 + 1] as f64;
+        let b = pixels[i * 4 + 2] as f64;
+        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        sum_luma += luma;
+        sum_luma2 += luma * luma;
+        if luma > 10.0 {
+            non_black_pixels += 1;
+        }
+        if g > 140.0 && b > 170.0 {
+            bright_cyan_pixels += 1;
+        }
+    }
+    let mean_luma = sum_luma / (pixel_count as f64);
+    let variance = (sum_luma2 / (pixel_count as f64)) - mean_luma * mean_luma;
+    let std_luma = variance.max(0.0).sqrt();
+
+    assert!(
+        non_black_pixels > pixel_count / 2,
+        "expected most of the frame to be non-black, got {}/{}",
+        non_black_pixels,
+        pixel_count
+    );
+    assert!(
+        std_luma > 25.0,
+        "expected rich luminance contrast (std > 25), got mean={:.2}, std={:.2}",
+        mean_luma,
+        std_luma
+    );
+    assert!(
+        bright_cyan_pixels > 40,
+        "expected glowing cyan crystal & bloom pixels (> 40), got {}",
+        bright_cyan_pixels
+    );
+
+    // 10. Assert directional shadow contrast on the ground deck behind the tall monolith
+    // Sun is at (+0.62, +0.72, +0.32), so monolith at (0.8, 0..4.4, 0.4) casts shadow along
+    // (-0.86, 0, -0.44) onto the deck around (-1.0, 0.0, -0.5).
+    // Compare luminance at shadowed point vs an unobstructed sunlit deck point at (3.2, 0.0, 5.2).
+    let sample_patch_luma = |world: Vec3| -> f64 {
+        let scr = cam
+            .world_to_screen(world, width as f32, height as f32)
+            .expect("world point must project inside viewport");
+        let cx = (scr.x.round() as i32).clamp(2, width as i32 - 3);
+        let cy = (scr.y.round() as i32).clamp(2, height as i32 - 3);
+        let mut acc = 0.0f64;
+        let mut n = 0.0f64;
+        for dy in -2..=2 {
+            for dx in -2..=2 {
+                let idx = (((cy + dy) as u32 * width + (cx + dx) as u32) * 4) as usize;
+                let r = pixels[idx] as f64;
+                let g = pixels[idx + 1] as f64;
+                let b = pixels[idx + 2] as f64;
+                acc += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                n += 1.0;
+            }
+        }
+        acc / n
+    };
+
+    let shadowed_luma = sample_patch_luma(Vec3::new(-1.1, 0.0, -0.55));
+    let sunlit_luma = sample_patch_luma(Vec3::new(2.2, 0.0, 5.2));
+    assert!(
+        sunlit_luma > shadowed_luma + 20.0,
+        "expected crisp directional shadow contrast on deck (sunlit={:.1} vs shadowed={:.1})",
+        sunlit_luma,
+        shadowed_luma
+    );
+
+    // 11. Verify SSAO actively darkens the sunlit contact seam at the front base of the monolith
+    let mut no_ao_scene = scene.clone();
+    no_ao_scene.ao_strength = 0.0;
+    let mut enc_no_ao = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    renderer
+        .render(
+            &device,
+            &queue,
+            &mut enc_no_ao,
+            &out_view,
+            width,
+            height,
+            &no_ao_scene,
+        )
+        .unwrap();
+    enc_no_ao.copy_texture_to_buffer(
+        TexelCopyTextureInfo {
+            texture: &out_tex,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+            aspect: TextureAspect::All,
+        },
+        TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+        },
+        Extent3d::d2(width, height),
+    );
+    queue.submit(vec![enc_no_ao.finish()]).unwrap();
+    let pixels_no_ao = readback.read_blocking(&device, 0, byte_len).unwrap();
+
+    let sample_world_in = |buf: &[u8], world: Vec3| -> f64 {
+        let scr = cam
+            .world_to_screen(world, width as f32, height as f32)
+            .unwrap();
+        let cx = (scr.x.round() as i32).clamp(2, width as i32 - 3);
+        let cy = (scr.y.round() as i32).clamp(2, height as i32 - 3);
+        let mut acc = 0.0f64;
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let idx = (((cy + dy) as u32 * width + (cx + dx) as u32) * 4) as usize;
+                acc += 0.2126 * buf[idx] as f64
+                    + 0.7152 * buf[idx + 1] as f64
+                    + 0.0722 * buf[idx + 2] as f64;
+            }
+        }
+        acc / 9.0
+    };
+    let contact_world = Vec3::new(0.8, 0.0, 1.62);
+    let contact_with_ao = sample_world_in(&pixels, contact_world);
+    let contact_without_ao = sample_world_in(&pixels_no_ao, contact_world);
+    assert!(
+        contact_with_ao < contact_without_ao * 0.88,
+        "expected SSAO to darken monolith-to-ground contact seam (no_ao={:.1} vs with_ao={:.1})",
+        contact_without_ao,
+        contact_with_ao
+    );
+
+    // Open flat deck far from structures must remain un-darkened by SSAO (zero tilted-plane bias)
+    let flat_world = Vec3::new(2.2, 0.0, 5.2);
+    let flat_with_ao = sample_world_in(&pixels, flat_world);
+    let flat_without_ao = sample_world_in(&pixels_no_ao, flat_world);
+    assert!(
+        (flat_with_ao - flat_without_ao).abs() < 2.0,
+        "expected flat open deck to have negligible SSAO self-occlusion (no_ao={:.1} vs with_ao={:.1})",
+        flat_without_ao,
+        flat_with_ao
+    );
+}
+
+#[test]
+fn gpu_render3d_night_spotlight_wet_mud_and_foliage() {
+    let Some((device, queue)) = try_request_gpu() else {
+        return;
+    };
+
+    let width = 320u32;
+    let height = 180u32;
+    let mut renderer = Render3d::new(&device, &queue, TextureFormat::Rgba8Unorm).unwrap();
+
+    let mud_normal = renderer
+        .upload_texture_rgba8_linear(64, 64, &make_wet_mud_normal_rgba(64))
+        .unwrap();
+    let wet_orm = renderer
+        .upload_texture_rgba8_linear(1, 1, &[255, 42, 0, 255])
+        .unwrap(); // R=1.0 AO, G=0.165 glossy wet roughness, B=0.0 dielectric
+    let mat_wet_mud = renderer
+        .upload_material(&Material3d {
+            base_color: [0.16, 0.11, 0.08, 1.0],
+            metallic: 0.0,
+            roughness: 1.0, // Driven by mr_tex.g (~0.165)
+            normal_scale: 1.6,
+            normal_tex: Some(mud_normal),
+            mr_tex: Some(wet_orm),
+            ..Material3d::default()
+        })
+        .unwrap();
+
+    let mut ground = plane_grid(32.0, 32.0, 8, 8);
+    for v in ground.vertices.iter_mut() {
+        v.uv[0] *= 10.0;
+        v.uv[1] *= 10.0;
+    }
+    ground.compute_tangents();
+    let h_ground = renderer.upload_mesh(&ground).unwrap();
+
+    let cam = Camera3d::tactical_perspective(Vec3::ZERO, 16.0);
+    let mut scene = Scene3d::new(cam);
+    // Pitch-dark night atmosphere (like Reference Image 3)
+    scene.sun_intensity = 0.0;
+    scene.sky_ambient = [0.004, 0.006, 0.010];
+    scene.ground_ambient = [0.002, 0.002, 0.003];
+    scene.fog_density = 0.0;
+    scene.clear_color = [0.0, 0.0, 0.0];
+    scene.add_instance(
+        Instance3d::new(h_ground, mat_wet_mud, Mat4::IDENTITY).with_cast_shadow(false),
+    );
+    // Warm mech headlamp spotlight slicing diagonally across the wet muddy terrain
+    scene.add_light(Light3d::spot(
+        Vec3::new(3.0, 2.2, 2.5),
+        Vec3::new(-0.7, -0.45, -0.55),
+        [1.0, 0.86, 0.65],
+        38.0,
+        14.0,
+        0.18,
+        0.48,
+    ));
+
+    let out_tex = device
+        .create_texture(&TextureDescriptor {
+            label: Some("night_out"),
+            size: Extent3d::d2(width, height),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        })
+        .unwrap();
+    let out_view = out_tex
+        .create_view(&TextureViewDescriptor::default())
+        .unwrap();
+    let byte_len = (width * height * 4) as u64;
+    let readback = device
+        .create_buffer(&BufferDescriptor {
+            label: Some("night_rb"),
+            size: byte_len,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    renderer
+        .render(&device, &queue, &mut enc, &out_view, width, height, &scene)
+        .unwrap();
+    enc.copy_texture_to_buffer(
+        TexelCopyTextureInfo {
+            texture: &out_tex,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+            aspect: TextureAspect::All,
+        },
+        TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+        },
+        Extent3d::d2(width, height),
+    );
+    queue.submit(vec![enc.finish()]).unwrap();
+
+    let px = readback.read_blocking(&device, 0, byte_len).unwrap();
+    let sample_world = |world: Vec3| -> f64 {
+        let scr = cam
+            .world_to_screen(world, width as f32, height as f32)
+            .unwrap();
+        let cx = (scr.x.round() as i32).clamp(2, width as i32 - 3);
+        let cy = (scr.y.round() as i32).clamp(2, height as i32 - 3);
+        let mut acc = 0.0f64;
+        for dy in -2..=2 {
+            for dx in -2..=2 {
+                let idx = (((cy + dy) as u32 * width + (cx + dx) as u32) * 4) as usize;
+                acc += 0.2126 * px[idx] as f64
+                    + 0.7152 * px[idx + 1] as f64
+                    + 0.0722 * px[idx + 2] as f64;
+            }
+        }
+        acc / 25.0
+    };
+
+    let beam_luma = sample_world(Vec3::new(0.0, 0.0, 0.1));
+    let dark_outside_luma = sample_world(Vec3::new(4.5, 0.0, -3.5));
+    assert!(
+        dark_outside_luma < 10.0,
+        "expected pitch-dark night outside spotlight cone, got {:.1}",
+        dark_outside_luma
+    );
+    assert!(
+        beam_luma > dark_outside_luma + 35.0,
+        "expected bright warm spotlight beam on wet mud (beam={:.1} vs outside={:.1})",
+        beam_luma,
+        dark_outside_luma
+    );
+}
+
+#[test]
+fn gpu_render3d_resize_buffer_growth_and_srgb_target() {
+    let Some((device, queue)) = try_request_gpu() else {
+        return;
+    };
+
+    // Exercise sRGB output target (hardware sRGB encoding path)
+    let mut renderer = Render3d::new(&device, &queue, TextureFormat::Rgba8UnormSrgb).unwrap();
+    assert_eq!(renderer.target_format(), TextureFormat::Rgba8UnormSrgb);
+
+    let mesh = renderer.upload_mesh(&box_mesh(0.5, 0.5, 0.5)).unwrap();
+    let mat = renderer
+        .upload_material(&Material3d::metal([0.6, 0.7, 0.85], 0.35))
+        .unwrap();
+    let (sk_mesh, skel) = build_skinned_droid();
+    let h_sk = renderer.upload_skinned_mesh(&sk_mesh).unwrap();
+    let rest_bones = skel.skin_matrices(&skel.rest_pose());
+
+    let cam = Camera3d::tactical_perspective(Vec3::ZERO, 24.0);
+
+    // 1. Empty scene at 128x64
+    let tex_small = device
+        .create_texture(&TextureDescriptor {
+            label: Some("small_out"),
+            size: Extent3d::d2(128, 64),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8UnormSrgb,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        })
+        .unwrap();
+    let view_small = tex_small
+        .create_view(&TextureViewDescriptor::default())
+        .unwrap();
+
+    let empty_scene = Scene3d::new(cam);
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    renderer
+        .render(
+            &device,
+            &queue,
+            &mut enc,
+            &view_small,
+            128,
+            64,
+            &empty_scene,
+        )
+        .unwrap();
+    queue.submit(vec![enc.finish()]).unwrap();
+
+    // 2. Resize to 256x128 with >64 instances & >8 skinned draws to force buffer growth
+    let tex_big = device
+        .create_texture(&TextureDescriptor {
+            label: Some("big_out"),
+            size: Extent3d::d2(256, 128),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8UnormSrgb,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        })
+        .unwrap();
+    let view_big = tex_big
+        .create_view(&TextureViewDescriptor::default())
+        .unwrap();
+
+    let mut crowd_scene = Scene3d::new(cam);
+    for gy in -4..=4 {
+        for gx in -4..=4 {
+            crowd_scene.add_instance(
+                Instance3d::new(
+                    mesh,
+                    mat,
+                    Mat4::from_translation(Vec3::new(gx as f32 * 1.4, 0.25, gy as f32 * 1.4)),
+                )
+                .with_color([0.9, 0.95, 1.0, 1.0]),
+            );
+        }
+    }
+    assert!(crowd_scene.instances.len() > 64);
+
+    for i in 0..10 {
+        crowd_scene.add_skinned(SkinnedDraw3d::new(
+            h_sk,
+            mat,
+            Mat4::from_translation(Vec3::new((i as f32 - 4.5) * 1.6, 0.0, 4.5)),
+            rest_bones.clone(),
+        ));
+    }
+    assert!(crowd_scene.skinned.len() > 8);
+
+    let rb = device
+        .create_buffer(&BufferDescriptor {
+            label: Some("big_rb"),
+            size: (256 * 128 * 4) as u64,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+
+    let mut enc2 = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    renderer
+        .render(
+            &device,
+            &queue,
+            &mut enc2,
+            &view_big,
+            256,
+            128,
+            &crowd_scene,
+        )
+        .unwrap();
+    enc2.copy_texture_to_buffer(
+        TexelCopyTextureInfo {
+            texture: &tex_big,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+            aspect: TextureAspect::All,
+        },
+        TexelCopyBufferInfo {
+            buffer: &rb,
+            layout: TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(256 * 4),
+                rows_per_image: Some(128),
+            },
+        },
+        Extent3d::d2(256, 128),
+    );
+    queue.submit(vec![enc2.finish()]).unwrap();
+
+    let px = rb
+        .read_blocking(&device, 0, (256 * 128 * 4) as u64)
+        .unwrap();
+    let lit = px
+        .chunks_exact(4)
+        .filter(|c| c[0] > 40 || c[1] > 40 || c[2] > 40)
+        .count();
+    assert!(
+        lit > 1000,
+        "expected instanced crowd and skinned draws to produce >1000 lit pixels, got {}",
+        lit
+    );
+}

@@ -1,0 +1,64 @@
+//! Reusable AAA top-down & 3/4 PBR 3D renderer built on Fero's native `gpu`, `gltf`, `anim3d`,
+//! `math`, and `image` crates.
+//!
+//! # Architecture
+//!
+//! Each call to [`Render3d::render`] executes a multi-pass HDR pipeline:
+//! 1. **Directional Shadow Map Pass** (`4096×4096` `Depth32Float`) centered on
+//!    `scene.camera.target` with texel-snapped orthographic projection, static-instanced and
+//!    skeletal-skinned shadow casters, and alpha-cutout + double-sided foliage shadow testing.
+//! 2. **HDR PBR Forward Pass** (`Rgba16Float` color + SRV-readable `Depth32Float` depth)
+//!    implementing Cook-Torrance GGX metallic-roughness shading, Gram-Schmidt tangent-space normal
+//!    mapping with mipmaps and 16× anisotropic filtering, glTF ORM maps (`R = AO`, `G = roughness`,
+//!    `B = metallic`), 16-tap rotated Poisson PCF soft directional shadows with slope-scaled normal
+//!    bias, alpha-cutout & two-sided foliage shading, high-contrast warm sunlight + cool hemisphere
+//!    fill, up to 32 dynamic point/spot lights with crisp penumbra cones, HDR emissive output, and
+//!    distance + height atmospheric fog.
+//! 3. **Depth-Based SSAO + Selective HDR Bloom + ACES Filmic Tonemapping Pass**: 4-tap downsample
+//!    bright-pass extract into a quarter-resolution `Rgba16Float` target, separable 9-tap Gaussian
+//!    blur X/Y, and full-resolution view-space depth SSAO contact/crevice darkening composited with
+//!    selective HDR bloom, exposure, ACES filmic tonemapping, and optional sRGB encoding directly
+//!    into the caller's target [`gpu::TextureView`], allowing 2D HUD overlays to composite cleanly
+//!    on top with `LoadOp::Load`.
+//!
+//! # Quick Start
+//!
+//! ```fero,no_run
+//! use anim3d::{Camera3d, box_mesh};
+//! use gpu::{
+//!     Backends, CommandEncoderDescriptor, DeviceDescriptor, Instance, RequestAdapterOptions,
+//!     TextureFormat,
+//! };
+//! use math::{Mat4, Vec3};
+//! use render3d::{Instance3d, Material3d, Render3d, Scene3d};
+//!
+//! let instance = Instance::new(Backends::PRIMARY);
+//! let adapter = instance
+//!     .request_adapter(&RequestAdapterOptions::default())
+//!     .unwrap();
+//! let (device, queue) = adapter
+//!     .request_device(&DeviceDescriptor::default())
+//!     .unwrap();
+//!
+//! let mut renderer = Render3d::new(&device, &queue, TextureFormat::Rgba8Unorm).unwrap();
+//! let mesh = renderer.upload_mesh(&box_mesh(2.0, 2.0, 2.0)).unwrap();
+//! let mat = renderer
+//!     .upload_material(&Material3d::metal([0.7, 0.78, 0.85], 0.35))
+//!     .unwrap();
+//!
+//! let mut scene = Scene3d::new(Camera3d::tactical_perspective(Vec3::ZERO, 16.0));
+//! scene
+//!     .instances
+//!     .push(Instance3d::new(mesh, mat, Mat4::IDENTITY));
+//! ```
+
+#![deny(missing_docs)]
+
+mod renderer;
+mod scene;
+
+pub use renderer::{MAX_BONES, MAX_LIGHTS, Render3d, SHADOW_MAP_SIZE};
+pub use scene::{
+    Instance3d, Light3d, LightKind, LoadedGltf, LoadedGltfPart, LoadedGltfSkinnedPart, Material3d,
+    MaterialHandle, MeshHandle, Scene3d, SkinnedDraw3d, SkinnedMeshHandle, TextureHandle,
+};

@@ -1,0 +1,140 @@
+//! Minimal end-to-end PBR scene setup demonstrating `render3d`:
+//! - 4096x4096 directional shadows, depth-based SSAO contact occlusion, and selective HDR bloom
+//! - Metallic hard-surface materials, emissive beacons, and alpha-cutout double-sided foliage
+//! - Dynamic spotlight cone illumination
+
+use anim3d::{Camera3d, bevel_box, box_mesh, octagonal_turret_base, plane_grid};
+use gpu::{
+    Backends, CommandEncoderDescriptor, DeviceDescriptor, Extent3d, Instance,
+    RequestAdapterOptions, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
+    TextureViewDescriptor,
+};
+use math::{Mat4, Vec3};
+use render3d::{Instance3d, Light3d, Material3d, Render3d, Scene3d};
+
+fn make_leaf_card_rgba(size: u32) -> Vec<u8> {
+    let mut data = vec![0u8; (size * size * 4) as usize];
+    let half = (size as f32) * 0.5;
+    for y in 0..size {
+        for x in 0..size {
+            let nx = (x as f32 - half) / half;
+            let ny = (y as f32) / (size as f32);
+            let width = (1.0 - (ny - 0.45).abs() * 1.45).clamp(0.0, 1.0) * 0.65;
+            let inside = nx.abs() < width && ny > 0.05 && ny < 0.96;
+            let idx = ((y * size + x) * 4) as usize;
+            data[idx] = 48;
+            data[idx + 1] = 132;
+            data[idx + 2] = 42;
+            data[idx + 3] = if inside { 255 } else { 0 };
+        }
+    }
+    data
+}
+
+fn main() {
+    let instance = Instance::new(Backends::PRIMARY);
+    let adapter = instance
+        .request_adapter(&RequestAdapterOptions::default())
+        .expect("no compatible GPU adapter found");
+    let (device, queue) = adapter
+        .request_device(&DeviceDescriptor::default())
+        .expect("failed to create GPU device");
+
+    let width = 800u32;
+    let height = 450u32;
+
+    let mut renderer =
+        Render3d::new(&device, &queue, TextureFormat::Rgba8Unorm).expect("Render3d::new failed");
+
+    let ground = renderer
+        .upload_mesh(&plane_grid(24.0, 24.0, 8, 8))
+        .expect("upload ground");
+    let wall = renderer
+        .upload_mesh(&bevel_box(3.0, 1.8, 1.2, 0.12))
+        .expect("upload wall");
+    let turret = renderer
+        .upload_mesh(&octagonal_turret_base(1.1, 0.7))
+        .expect("upload turret");
+    let leaf_quad = renderer
+        .upload_mesh(&box_mesh(1.1, 1.2, 0.04))
+        .expect("upload leaf card");
+
+    let leaf_tex = renderer
+        .upload_texture_rgba8(32, 32, &make_leaf_card_rgba(32))
+        .expect("upload leaf texture");
+
+    let mat_sand = renderer
+        .upload_material(&Material3d::matte([0.52, 0.44, 0.30]))
+        .expect("upload sand material");
+    let mat_steel = renderer
+        .upload_material(&Material3d::metal([0.36, 0.42, 0.50], 0.32))
+        .expect("upload steel material");
+    let mat_node = renderer
+        .upload_material(&Material3d::emissive([0.12, 0.88, 1.0], 5.0))
+        .expect("upload emissive material");
+    let mat_foliage = renderer
+        .upload_material(
+            &Material3d {
+                base_color: [1.0, 1.0, 1.0, 1.0],
+                metallic: 0.0,
+                roughness: 0.32,
+                albedo_tex: Some(leaf_tex),
+                ..Material3d::default()
+            }
+            .with_alpha_cutoff(0.45)
+            .with_double_sided(true),
+        )
+        .expect("upload foliage material");
+
+    let mut scene = Scene3d::new(Camera3d::tactical_perspective(Vec3::ZERO, 18.0));
+    scene.ao_strength = 0.65;
+    scene.bloom_threshold = 1.35;
+    scene.bloom_intensity = 0.32;
+
+    scene.add_instance(Instance3d::new(ground, mat_sand, Mat4::IDENTITY).with_cast_shadow(false));
+    scene.add_instance(Instance3d::new(
+        wall,
+        mat_steel,
+        Mat4::from_translation(Vec3::new(0.0, 0.9, -2.5)),
+    ));
+    scene.add_instance(Instance3d::new(
+        turret,
+        mat_node,
+        Mat4::from_translation(Vec3::new(2.5, 0.35, 1.0)),
+    ));
+    scene.add_instance(Instance3d::new(
+        leaf_quad,
+        mat_foliage,
+        Mat4::from_translation(Vec3::new(-2.8, 0.6, 1.5)) * Mat4::from_rotation_y(0.6),
+    ));
+    scene.add_light(Light3d::spot(
+        Vec3::new(-3.0, 4.5, 4.0),
+        Vec3::new(0.5, -1.0, -0.7),
+        [1.0, 0.82, 0.48],
+        22.0,
+        14.0,
+        0.22,
+        0.52,
+    ));
+
+    let out_tex = device
+        .create_texture(&TextureDescriptor {
+            label: Some("basic_pbr_out"),
+            size: Extent3d::d2(width, height),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::RENDER_ATTACHMENT,
+        })
+        .expect("create target");
+    let out_view = out_tex
+        .create_view(&TextureViewDescriptor::default())
+        .expect("create view");
+
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    renderer
+        .render(&device, &queue, &mut enc, &out_view, width, height, &scene)
+        .expect("render frame");
+    queue.submit(vec![enc.finish()]).expect("submit frame");
+}
