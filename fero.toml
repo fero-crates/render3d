@@ -1,7 +1,7 @@
 [package]
 name = "render3d"
-version = "0.1.0"
-description = "Reusable AAA top-down & 3/4 PBR 3D renderer with 4096x4096 rotated-Poisson PCF shadows, depth-based SSAO contact occlusion, alpha-cutout foliage, hardware instancing, skeletal skinning, selective HDR bloom, and ACES tonemapping"
+version = "0.1.1"
+description = "Reusable AAA top-down & 3/4 PBR & stylized cel-shaded 3D renderer with 4096x4096 rotated-Poisson PCF shadows, depth-based SSAO, screen-space cel-ink outlines, alpha-cutout foliage, hardware instancing, skeletal skinning, selective HDR bloom, and ACES tonemapping"
 authors = ["Fero Contributors"]
 license = "MIT"
 repository = "https://github.com/fero-crates/render3d"

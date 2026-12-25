@@ -334,6 +334,15 @@ pub struct Scene3d {
     pub bloom_intensity: f32,
     /// Exposure multiplier applied prior to ACES filmic tonemapping.
     pub exposure: f32,
+    /// Stylized cel/toon shading blend in `[0.0, 1.0]` (`0.0` = photorealistic GGX PBR,
+    /// `1.0` = crisp 3-band stylized toon diffuse + glossy cel specular + cool shadow tint).
+    pub toon_strength: f32,
+    /// Stylized Fresnel silhouette rim-light boost in `[0.0, 1.0]` (default `0.0`).
+    pub rim_strength: f32,
+    /// Screen-space cel-ink silhouette outline strength in `[0.0, 1.0]` (default `0.0`).
+    pub outline_strength: f32,
+    /// Post-tonemap color saturation multiplier (default `1.0`; e.g. `1.18` for stylized pop).
+    pub saturation: f32,
     /// Linear HDR background clear color for the 3D viewport.
     pub clear_color: [f32; 3],
     /// Dynamic 3D point and spot lights (up to 32 active per frame).
@@ -365,6 +374,10 @@ impl Scene3d {
             bloom_threshold: 1.35,
             bloom_intensity: 0.32,
             exposure: 1.05,
+            toon_strength: 0.0,
+            rim_strength: 0.0,
+            outline_strength: 0.0,
+            saturation: 1.0,
             clear_color: [0.04, 0.06, 0.11],
             lights: Vec::new(),
             instances: Vec::new(),
@@ -477,6 +490,10 @@ mod tests {
         assert!((scene.bloom_intensity - 0.32).abs() < 1e-6);
         assert!(scene.shadow_bias > 0.0 && scene.shadow_bias < 0.002);
         assert!(scene.shadow_normal_bias > 0.0 && scene.shadow_normal_bias < 0.05);
+        assert_eq!(scene.toon_strength, 0.0);
+        assert_eq!(scene.rim_strength, 0.0);
+        assert_eq!(scene.outline_strength, 0.0);
+        assert!((scene.saturation - 1.0).abs() < 1e-6);
     }
 
     #[test]

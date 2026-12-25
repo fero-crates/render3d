@@ -76,6 +76,7 @@ struct FrameUniform {
     ground_ambient_fog: [f32; 4],
     fog_color_height: [f32; 4],
     light_counts: [u32; 4],
+    toon_params: [f32; 4],
     lights: [GpuLight; MAX_LIGHTS],
 }
 
@@ -1544,6 +1545,12 @@ impl Render3d {
                 scene.fog_height_falloff.max(0.0),
             ],
             light_counts: [light_count as u32, 0, 0, 0],
+            toon_params: [
+                scene.toon_strength.clamp(0.0, 1.0),
+                scene.rim_strength.clamp(0.0, 1.0),
+                0.0,
+                0.0,
+            ],
             lights: gpu_lights,
         };
         queue.write_buffer(&self.frame_uniform_buf, 0, struct_as_bytes(&frame_u))?;
@@ -1684,8 +1691,18 @@ impl Render3d {
                 scene.bloom_threshold.max(0.05),
                 scene.bloom_intensity.max(0.0),
             ],
-            tone_params: [scene.exposure.max(0.01), encode_srgb, 0.25, ao_strength],
-            ao_params: [width as f32, height as f32, 1.8, 0.0],
+            tone_params: [
+                scene.exposure.max(0.01),
+                encode_srgb,
+                scene.saturation.clamp(0.0, 2.0),
+                ao_strength,
+            ],
+            ao_params: [
+                width as f32,
+                height as f32,
+                1.8,
+                scene.outline_strength.clamp(0.0, 1.0),
+            ],
             inv_proj: inv_proj_cols,
         };
         queue.write_buffer(&self.post_uniform_buf, 0, struct_as_bytes(&post_bright))?;

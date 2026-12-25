@@ -24,6 +24,7 @@ struct FrameUniform {
     ground_ambient_fog: vec4<f32>, // xyz = ground ambient RGB, w = fog density
     fog_color_height: vec4<f32>,   // xyz = fog linear RGB, w = fog height falloff
     light_counts: vec4<u32>,       // x = active light count (0..=32)
+    toon_params: vec4<f32>,        // x = toon_strength, y = rim_strength, zw = unused
     lights: array<GpuLight, 32>,
 };
 
@@ -319,6 +320,13 @@ fn f_schlick_roughness(cos_theta: f32, f0: vec3<f32>, roughness: f32) -> vec3<f3
     return f0 + (max_f - f0) * x5;
 }
 
+fn toon_ramp(x: f32) -> f32 {
+    // Crisp 3-band stylized cel ramp (shadow -> midtone -> sunlit highlight) with anti-aliased steps.
+    let s1 = smoothstep(0.14, 0.22, x);
+    let s2 = smoothstep(0.54, 0.64, x);
+    return 0.07 + s1 * 0.48 + s2 * 0.49;
+}
+
 fn eval_brdf(
     n: vec3<f32>,
     v: vec3<f32>,
@@ -342,13 +350,29 @@ fn eval_brdf(
     let geom = g_smith(n_dot_v, n_dot_l, roughness);
     let fresnel = f_schlick(h_dot_v, f0);
 
-    let spec = min(
+    let spec_pbr = min(
         (ndf * geom * fresnel) / max(4.0 * n_dot_v * n_dot_l, 0.001),
         vec3<f32>(32.0),
     );
     let kd = (vec3<f32>(1.0) - fresnel) * (1.0 - metallic);
-    let diff = kd * albedo / PI;
-    return (diff + spec) * radiance * n_dot_l;
+    let diff_pbr = kd * albedo / PI;
+    let pbr_out = (diff_pbr + spec_pbr) * radiance * n_dot_l;
+
+    let toon = frame.toon_params.x;
+    if toon <= 0.001 {
+        return pbr_out;
+    }
+
+    // Stylized cel-shaded diffuse + crisp glossy specular band (preserves metallic tint).
+    let cel_ndl = toon_ramp(n_dot_l);
+    let cel_diff = albedo * (1.0 - metallic * 0.55) * (cel_ndl / PI);
+    let gloss_thresh = mix(0.92, 0.985, roughness);
+    let cel_spec_mask = smoothstep(gloss_thresh - 0.03, gloss_thresh + 0.015, n_dot_h)
+        * (1.0 - roughness * 0.72);
+    let cel_spec_col = mix(vec3<f32>(1.0), albedo * 1.35 + vec3<f32>(0.2), metallic);
+    let cel_spec = cel_spec_col * cel_spec_mask * 0.42;
+    let toon_out = (cel_diff + cel_spec) * radiance;
+    return mix(pbr_out, toon_out, toon);
 }
 
 fn sample_directional_shadow(
@@ -477,7 +501,8 @@ fn fs_pbr(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) 
     var shadow = 1.0;
     var lo = vec3<f32>(0.0);
     if sun_intensity > 1e-4 {
-        shadow = sample_directional_shadow(in.world_pos, geom_n, sun_dir, in.clip_pos.xy);
+        let raw_shadow = sample_directional_shadow(in.world_pos, geom_n, sun_dir, in.clip_pos.xy);
+        shadow = mix(raw_shadow, smoothstep(0.26, 0.64, raw_shadow), frame.toon_params.x * 0.72);
         lo = eval_brdf(n, v, sun_dir, albedo, metallic, roughness, f0, sun_radiance) * shadow;
     }
 
@@ -527,7 +552,14 @@ fn fs_pbr(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) 
 
     let f_amb = f_schlick_roughness(n_dot_v, f0, roughness);
     let kd_amb = (vec3<f32>(1.0) - f_amb) * (1.0 - metallic);
-    let amb_diff = kd_amb * albedo * amb_irrad * baked_ao;
+    // In stylized toon mode, cast shadows pick up a rich cool indigo-blue painterly bounce.
+    let toon = frame.toon_params.x;
+    let shadow_tint = mix(
+        vec3<f32>(1.0),
+        vec3<f32>(0.78, 0.88, 1.24),
+        toon * (1.0 - shadow) * 0.65,
+    );
+    let amb_diff = kd_amb * albedo * amb_irrad * shadow_tint * baked_ao;
 
     let sun_factor = clamp(sun_intensity * 0.35, 0.0, 1.0);
     let refl = reflect(-v, n);
@@ -539,7 +571,7 @@ fn fs_pbr(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) 
         + frame.sun_color_bias.xyz * (0.34 * sun_glint);
     let amb_spec = env_spec * f_amb * mix(1.0, 0.22, roughness * roughness) * baked_ao;
 
-    // Subtle crisp bevel Fresnel rim that scales cleanly with active sun + sky illumination.
+    // Subtle crisp bevel Fresnel rim + optional stylized cartoon silhouette rim boost.
     let rim_pow = pow(clamp(1.0 - n_dot_v, 0.0, 1.0), 3.6);
     let rim_color = mix(
         gnd_amb * 0.30,
@@ -547,7 +579,20 @@ fn fs_pbr(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) 
         hemi_t,
     );
     let rim_strength = mix(0.24, 0.06, roughness) * (0.30 + 0.70 * shadow) * baked_ao;
-    let rim = rim_color * (rim_pow * rim_strength);
+    let rim_pbr = rim_color * (rim_pow * rim_strength);
+
+    let cel_rim_boost = frame.toon_params.y;
+    var rim = rim_pbr;
+    if cel_rim_boost > 0.001 {
+        let cel_fresnel = smoothstep(0.46, 0.74, 1.0 - n_dot_v);
+        let up_bias = clamp(geom_n.y * 0.4 + 0.6, 0.15, 1.0);
+        let cel_rim_col = mix(
+            sky_amb * 1.65 + vec3<f32>(0.05, 0.12, 0.22),
+            frame.sun_color_bias.xyz * 0.55 + sky_amb * 1.35,
+            sun_factor,
+        );
+        rim = rim + cel_rim_col * (cel_fresnel * cel_rim_boost * up_bias * (0.38 + 0.62 * shadow) * baked_ao);
+    }
 
     // 4. HDR Emissive (drives selective bloom pass).
     let emissive = mat.emissive_metallic.xyz + in.inst_emissive.rgb * in.inst_emissive.a;

@@ -6,9 +6,9 @@
 
 struct PostUniform {
     texel_dir: vec4<f32>,   // xy = texel step or blur dir, z = bloom_threshold, w = bloom_intensity
-    tone_params: vec4<f32>, // x = exposure, y = encode_srgb (1.0 or 0.0), z = bloom_knee, w = ao_strength
-    ao_params: vec4<f32>,   // xy = viewport_dims (w, h), z = ao_world_radius, w = unused
-    inv_proj: mat4x4<f32>,  // inverse projection matrix for view-space SSAO
+    tone_params: vec4<f32>, // x = exposure, y = encode_srgb, z = bloom_knee (extract) / saturation (tonemap), w = ao_strength
+    ao_params: vec4<f32>,   // xy = viewport_dims (w, h), z = ao_world_radius, w = outline_strength
+    inv_proj: mat4x4<f32>,  // inverse projection matrix for view-space SSAO & cel outlines
 };
 
 @group(0) @binding(0) var<uniform> post: PostUniform;
@@ -244,6 +244,59 @@ fn linear_to_srgb_channel(c: f32) -> f32 {
     return 1.055 * pow(clamped, 1.0 / 2.4) - 0.055;
 }
 
+fn compute_cel_outline(uv: vec2<f32>) -> f32 {
+    let strength = post.ao_params.w;
+    if strength <= 0.001 {
+        return 0.0;
+    }
+
+    let dims_f = max(post.ao_params.xy, vec2<f32>(1.0, 1.0));
+    let dims_i = vec2<i32>(i32(dims_f.x), i32(dims_f.y));
+    let px = clamp(i32(uv.x * dims_f.x), 0, dims_i.x - 1);
+    let py = clamp(i32(uv.y * dims_f.y), 0, dims_i.y - 1);
+
+    let d_c = load_depth(px, py, dims_i);
+    if d_c >= 0.9999 {
+        return 0.0;
+    }
+    let p_c = reconstruct_view_pos(px, py, d_c, dims_f);
+
+    // Second-order depth Laplacian detects true 3D silhouette steps (buildings, colonists, rocks,
+    // alien trees, monsters) while staying 0.0 on smooth tilted terrain planes!
+    let d_l = load_depth(px - 1, py, dims_i);
+    let d_r = load_depth(px + 1, py, dims_i);
+    let d_u = load_depth(px, py - 1, dims_i);
+    let d_d = load_depth(px, py + 1, dims_i);
+
+    let z_c = -p_c.z;
+    let z_l = -reconstruct_view_pos(max(px - 1, 0), py, d_l, dims_f).z;
+    let z_r = -reconstruct_view_pos(min(px + 1, dims_i.x - 1), py, d_r, dims_f).z;
+    let z_u = -reconstruct_view_pos(px, max(py - 1, 0), d_u, dims_f).z;
+    let z_d = -reconstruct_view_pos(px, min(py + 1, dims_i.y - 1), d_d, dims_f).z;
+
+    // Linear plane prediction residual along X and Y: zero on flat tilted ground, spikes on silhouettes!
+    let lap_x = abs((z_l + z_r) * 0.5 - z_c);
+    let lap_y = abs((z_u + z_d) * 0.5 - z_c);
+    let max_lap = max(lap_x, lap_y);
+
+    // Scale threshold with camera distance so ink thickness stays clean across zoom levels.
+    let z_thresh = max(z_c * 0.0055, 0.045);
+    let depth_edge = smoothstep(z_thresh, z_thresh * 2.4, max_lap);
+
+    // Also add subtle hard-surface crease edge between steep facets (only where surface bends sharply).
+    let p_l = reconstruct_view_pos(max(px - 1, 0), py, d_l, dims_f);
+    let p_r = reconstruct_view_pos(min(px + 1, dims_i.x - 1), py, d_r, dims_f);
+    let p_u = reconstruct_view_pos(px, max(py - 1, 0), d_u, dims_f);
+    let p_d = reconstruct_view_pos(px, min(py + 1, dims_i.y - 1), d_d, dims_f);
+
+    let n_ul = normalize(cross(p_c - p_l, p_u - p_c) + vec3<f32>(0.0, 0.0, 1e-6));
+    let n_dr = normalize(cross(p_r - p_c, p_c - p_d) + vec3<f32>(0.0, 0.0, 1e-6));
+    let n_diff = clamp(1.0 - abs(dot(n_ul, n_dr)), 0.0, 1.0);
+    let crease_edge = smoothstep(0.32, 0.68, n_diff) * 0.42;
+
+    return clamp(max(depth_edge, crease_edge) * strength, 0.0, 0.85);
+}
+
 @fragment
 fn fs_tonemap(in: PostOut) -> @location(0) vec4<f32> {
     let hdr = textureSample(src_tex, lin_sampler, in.uv).rgb;
@@ -257,6 +310,20 @@ fn fs_tonemap(in: PostOut) -> @location(0) vec4<f32> {
 
     let combined = max(hdr * final_ao + bloom * post.texel_dir.w, vec3<f32>(0.0)) * post.tone_params.x;
     var mapped = aces_filmic(combined);
+
+    // Optional post-tonemap vibrancy / saturation lift for stylized palettes.
+    let sat = post.tone_params.z;
+    if abs(sat - 1.0) > 0.001 {
+        let luma = dot(mapped, vec3<f32>(0.2126, 0.7152, 0.0722));
+        mapped = clamp(mix(vec3<f32>(luma), mapped, sat), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+
+    // Optional crisp cel-ink silhouette contour (preserves glowing HDR emissive cores).
+    let edge = compute_cel_outline(in.uv) * (1.0 - emissive_keep * 0.85);
+    if edge > 0.001 {
+        let ink = vec3<f32>(0.032, 0.044, 0.092);
+        mapped = mix(mapped, ink, edge);
+    }
 
     if post.tone_params.y > 0.5 {
         mapped = vec3<f32>(
