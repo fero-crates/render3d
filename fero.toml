@@ -6,7 +6,7 @@ authors = ["Fero Contributors"]
 license = "MIT"
 repository = "https://github.com/fero-crates/render3d"
 categories = ["game-development", "graphics"]
-keywords = ["3d", "pbr", "renderer", "shadows", "ssao", "bloom", "gltf"]
+keywords = ["3d", "pbr", "renderer", "shadows", "gltf"]
 
 [dependencies]
 math = "0.2.1"
