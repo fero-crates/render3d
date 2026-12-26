@@ -1012,3 +1012,133 @@ fn gpu_render3d_resize_buffer_growth_and_srgb_target() {
         lit
     );
 }
+
+#[test]
+fn gpu_render3d_fxaa_smooths_edges_and_preserves_srgb_parity() {
+    let Some((device, queue)) = try_request_gpu() else {
+        return;
+    };
+
+    let width = 256u32;
+    let height = 256u32;
+    let byte_len = (width * height * 4) as u64;
+
+    let mut r_unorm = Render3d::new(&device, &queue, TextureFormat::Rgba8Unorm).unwrap();
+    let mut r_srgb = Render3d::new(&device, &queue, TextureFormat::Rgba8UnormSrgb).unwrap();
+
+    let box_m = box_mesh(3.2, 1.2, 3.2);
+    let h_mesh_u = r_unorm.upload_mesh(&box_m).unwrap();
+    let h_mat_u = r_unorm
+        .upload_material(&Material3d::matte([0.88, 0.92, 0.96]))
+        .unwrap();
+    let h_mesh_s = r_srgb.upload_mesh(&box_m).unwrap();
+    let h_mat_s = r_srgb
+        .upload_material(&Material3d::matte([0.88, 0.92, 0.96]))
+        .unwrap();
+
+    let cam = Camera3d::tactical_perspective(Vec3::ZERO, 14.0);
+    let xf = Mat4::from_rotation_y(0.42);
+    let mut scene_u = Scene3d::new(cam);
+    scene_u.clear_color = [0.02, 0.03, 0.05];
+    scene_u.add_instance(Instance3d::new(h_mesh_u, h_mat_u, xf));
+
+    let mut scene_s = Scene3d::new(cam);
+    scene_s.clear_color = [0.02, 0.03, 0.05];
+    scene_s.add_instance(Instance3d::new(h_mesh_s, h_mat_s, xf));
+
+    let render_read = |renderer: &mut Render3d, fmt: TextureFormat, scene: &Scene3d| -> Vec<u8> {
+        let tex = device
+            .create_texture(&TextureDescriptor {
+                label: Some("fxaa_test_out"),
+                size: Extent3d::d2(width, height),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: fmt,
+                usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+            })
+            .unwrap();
+        let view = tex.create_view(&TextureViewDescriptor::default()).unwrap();
+        let rb = device
+            .create_buffer(&BufferDescriptor {
+                label: Some("fxaa_test_rb"),
+                size: byte_len,
+                usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            })
+            .unwrap();
+        let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+        renderer
+            .render(&device, &queue, &mut enc, &view, width, height, scene)
+            .unwrap();
+        enc.copy_texture_to_buffer(
+            TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+                aspect: TextureAspect::All,
+            },
+            TexelCopyBufferInfo {
+                buffer: &rb,
+                layout: TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(width * 4),
+                    rows_per_image: Some(height),
+                },
+            },
+            Extent3d::d2(width, height),
+        );
+        queue.submit(vec![enc.finish()]).unwrap();
+        rb.read_blocking(&device, 0, byte_len).unwrap()
+    };
+
+    scene_u.fxaa_enabled = false;
+    let px_no_aa = render_read(&mut r_unorm, TextureFormat::Rgba8Unorm, &scene_u);
+    scene_u.fxaa_enabled = true;
+    let px_fxaa_u = render_read(&mut r_unorm, TextureFormat::Rgba8Unorm, &scene_u);
+    scene_s.fxaa_enabled = true;
+    let px_fxaa_s = render_read(&mut r_srgb, TextureFormat::Rgba8UnormSrgb, &scene_s);
+
+    // 1. FXAA must actively blend pixels along the diagonal high-contrast box edges
+    let mut changed_pixels = 0usize;
+    let mut sum_no_aa = 0.0f64;
+    let mut sum_fxaa_u = 0.0f64;
+    let mut max_srgb_err = 0i32;
+    for i in 0..(width * height) as usize {
+        let o = i * 4;
+        assert_eq!(px_fxaa_u[o + 3], 255);
+        assert_eq!(px_fxaa_s[o + 3], 255);
+        let d_aa = (px_no_aa[o] as i32 - px_fxaa_u[o] as i32).abs()
+            + (px_no_aa[o + 1] as i32 - px_fxaa_u[o + 1] as i32).abs()
+            + (px_no_aa[o + 2] as i32 - px_fxaa_u[o + 2] as i32).abs();
+        if d_aa >= 12 {
+            changed_pixels += 1;
+        }
+        sum_no_aa += px_no_aa[o] as f64 + px_no_aa[o + 1] as f64 + px_no_aa[o + 2] as f64;
+        sum_fxaa_u += px_fxaa_u[o] as f64 + px_fxaa_u[o + 1] as f64 + px_fxaa_u[o + 2] as f64;
+        for c in 0..3 {
+            let err = (px_fxaa_u[o + c] as i32 - px_fxaa_s[o + c] as i32).abs();
+            if err > max_srgb_err {
+                max_srgb_err = err;
+            }
+        }
+    }
+    assert!(
+        changed_pixels >= 80,
+        "expected FXAA to smooth diagonal edges (>= 80 changed edge pixels), got {}",
+        changed_pixels
+    );
+    // Overall scene brightness must stay nearly identical
+    let mean_diff = (sum_no_aa - sum_fxaa_u).abs() / ((width * height * 3) as f64);
+    assert!(
+        mean_diff < 1.5,
+        "expected FXAA to preserve overall brightness (mean_diff={:.3})",
+        mean_diff
+    );
+    // Hardware-sRGB output and manual-sRGB Rgba8Unorm output must match within 2 LSB!
+    assert!(
+        max_srgb_err <= 2,
+        "expected exact sRGB parity between Rgba8Unorm and Rgba8UnormSrgb (max_err={})",
+        max_srgb_err
+    );
+}

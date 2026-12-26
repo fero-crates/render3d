@@ -2,7 +2,8 @@
 // 1. fs_bright_extract: 4-tap box downsample + selective soft-knee bright-pass bloom extraction
 // 2. fs_blur: 9-tap separable Gaussian blur (horizontal & vertical passes)
 // 3. fs_tonemap: view-space depth SSAO contact/crevice darkening + bloom composite + exposure +
-//                ACES filmic tonemapping + optional sRGB encode
+//                ACES filmic tonemapping + optional sRGB/luma encode
+// 4. fs_fxaa: NVIDIA FXAA 3.11 quality fullscreen anti-aliasing in perceptual sRGB space
 
 struct PostUniform {
     texel_dir: vec4<f32>,   // xy = texel step or blur dir, z = bloom_threshold, w = bloom_intensity
@@ -244,6 +245,14 @@ fn linear_to_srgb_channel(c: f32) -> f32 {
     return 1.055 * pow(clamped, 1.0 / 2.4) - 0.055;
 }
 
+fn srgb_to_linear_channel(c: f32) -> f32 {
+    let clamped = clamp(c, 0.0, 1.0);
+    if clamped <= 0.04045 {
+        return clamped / 12.92;
+    }
+    return pow((clamped + 0.055) / 1.055, 2.4);
+}
+
 fn compute_cel_outline(uv: vec2<f32>) -> f32 {
     let strength = post.ao_params.w;
     if strength <= 0.001 {
@@ -333,5 +342,143 @@ fn fs_tonemap(in: PostOut) -> @location(0) vec4<f32> {
         );
     }
 
-    return vec4<f32>(mapped, 1.0);
+    // When tone_params.y > 1.5, output goes to the intermediate Rgba8Unorm LDR buffer for FXAA:
+    // store perceptual sRGB luma in alpha so FXAA 3.11 runs with zero extra luma dot products.
+    let out_alpha = select(
+        1.0,
+        dot(mapped, vec3<f32>(0.299, 0.587, 0.114)),
+        post.tone_params.y > 1.5,
+    );
+    return vec4<f32>(mapped, out_alpha);
+}
+
+fn fxaa_finalize(srgb: vec3<f32>) -> vec4<f32> {
+    if post.tone_params.y < 0.5 {
+        return vec4<f32>(
+            srgb_to_linear_channel(srgb.r),
+            srgb_to_linear_channel(srgb.g),
+            srgb_to_linear_channel(srgb.b),
+            1.0,
+        );
+    }
+    return vec4<f32>(srgb, 1.0);
+}
+
+@fragment
+fn fs_fxaa(in: PostOut) -> @location(0) vec4<f32> {
+    let rcp = post.texel_dir.xy;
+    let uv = in.uv;
+
+    let center = textureSampleLevel(src_tex, lin_sampler, uv, 0.0);
+    let luma_m = center.a;
+    let luma_n = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(0.0, -rcp.y), 0.0).a;
+    let luma_s = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(0.0,  rcp.y), 0.0).a;
+    let luma_w = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-rcp.x, 0.0), 0.0).a;
+    let luma_e = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( rcp.x, 0.0), 0.0).a;
+
+    let luma_min = min(luma_m, min(min(luma_n, luma_s), min(luma_w, luma_e)));
+    let luma_max = max(luma_m, max(max(luma_n, luma_s), max(luma_w, luma_e)));
+    let luma_range = luma_max - luma_min;
+
+    // Early-out on low-contrast areas so crisp flat surfaces & interior details stay razor-sharp.
+    if luma_range < max(0.0312, luma_max * 0.125) {
+        return fxaa_finalize(center.rgb);
+    }
+
+    let luma_nw = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-rcp.x, -rcp.y), 0.0).a;
+    let luma_ne = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( rcp.x, -rcp.y), 0.0).a;
+    let luma_sw = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-rcp.x,  rcp.y), 0.0).a;
+    let luma_se = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( rcp.x,  rcp.y), 0.0).a;
+
+    let luma_ns = luma_n + luma_s;
+    let luma_we = luma_w + luma_e;
+    let luma_left_corners = luma_nw + luma_sw;
+    let luma_right_corners = luma_ne + luma_se;
+    let luma_top_corners = luma_nw + luma_ne;
+    let luma_bottom_corners = luma_sw + luma_se;
+
+    let edge_h = abs(-2.0 * luma_w + luma_left_corners)
+        + abs(-2.0 * luma_m + luma_ns) * 2.0
+        + abs(-2.0 * luma_e + luma_right_corners);
+    let edge_v = abs(-2.0 * luma_n + luma_top_corners)
+        + abs(-2.0 * luma_m + luma_we) * 2.0
+        + abs(-2.0 * luma_s + luma_bottom_corners);
+    let is_horiz = edge_h >= edge_v;
+
+    let luma_1 = select(luma_w, luma_n, is_horiz);
+    let luma_2 = select(luma_e, luma_s, is_horiz);
+    let grad_1 = abs(luma_1 - luma_m);
+    let grad_2 = abs(luma_2 - luma_m);
+    let is_1_steepest = grad_1 >= grad_2;
+    let grad_scaled = 0.25 * max(grad_1, grad_2);
+
+    var step_len = select(rcp.x, rcp.y, is_horiz);
+    var luma_local_avg = 0.0;
+    if is_1_steepest {
+        step_len = -step_len;
+        luma_local_avg = 0.5 * (luma_1 + luma_m);
+    } else {
+        luma_local_avg = 0.5 * (luma_2 + luma_m);
+    }
+
+    var cur_uv = uv;
+    if is_horiz {
+        cur_uv.y = cur_uv.y + step_len * 0.5;
+    } else {
+        cur_uv.x = cur_uv.x + step_len * 0.5;
+    }
+
+    let edge_step = select(vec2<f32>(0.0, rcp.y), vec2<f32>(rcp.x, 0.0), is_horiz);
+    var uv_1 = cur_uv - edge_step;
+    var uv_2 = cur_uv + edge_step;
+    var luma_end_1 = textureSampleLevel(src_tex, lin_sampler, uv_1, 0.0).a - luma_local_avg;
+    var luma_end_2 = textureSampleLevel(src_tex, lin_sampler, uv_2, 0.0).a - luma_local_avg;
+    var reached_1 = abs(luma_end_1) >= grad_scaled;
+    var reached_2 = abs(luma_end_2) >= grad_scaled;
+
+    var steps = array<f32, 8>(1.0, 1.5, 2.0, 2.0, 2.0, 2.0, 4.0, 8.0);
+    for (var i = 0; i < 8; i = i + 1) {
+        if reached_1 && reached_2 {
+            break;
+        }
+        let mult = steps[i];
+        if !reached_1 {
+            uv_1 = uv_1 - edge_step * mult;
+            luma_end_1 = textureSampleLevel(src_tex, lin_sampler, uv_1, 0.0).a - luma_local_avg;
+            reached_1 = abs(luma_end_1) >= grad_scaled;
+        }
+        if !reached_2 {
+            uv_2 = uv_2 + edge_step * mult;
+            luma_end_2 = textureSampleLevel(src_tex, lin_sampler, uv_2, 0.0).a - luma_local_avg;
+            reached_2 = abs(luma_end_2) >= grad_scaled;
+        }
+    }
+
+    let dist_1 = select(uv.y - uv_1.y, uv.x - uv_1.x, is_horiz);
+    let dist_2 = select(uv_2.y - uv.y, uv_2.x - uv.x, is_horiz);
+    let is_dir_1 = dist_1 < dist_2;
+    let dist_final = min(dist_1, dist_2);
+    let edge_span = max(dist_1 + dist_2, 1e-6);
+
+    let is_luma_smaller = luma_m < luma_local_avg;
+    let end_luma = select(luma_end_2, luma_end_1, is_dir_1);
+    let correct_var = (end_luma < 0.0) != is_luma_smaller;
+    let edge_offset = select(0.0, 0.5 - dist_final / edge_span, correct_var);
+
+    // Sub-pixel aliasing removal (tames fine 1px specular / thin conduit / grass sparkle).
+    let luma_avg = (2.0 * (luma_ns + luma_we) + luma_left_corners + luma_right_corners) / 12.0;
+    let subpix_1 = clamp(abs(luma_avg - luma_m) / max(luma_range, 1e-5), 0.0, 1.0);
+    let subpix_2 = (-2.0 * subpix_1 + 3.0) * subpix_1 * subpix_1;
+    let subpix_offset = subpix_2 * subpix_2 * 0.75;
+
+    let final_offset = max(edge_offset, subpix_offset);
+    var final_uv = uv;
+    if is_horiz {
+        final_uv.y = final_uv.y + final_offset * step_len;
+    } else {
+        final_uv.x = final_uv.x + final_offset * step_len;
+    }
+
+    let aa_srgb = textureSampleLevel(src_tex, lin_sampler, final_uv, 0.0).rgb;
+    return fxaa_finalize(aa_srgb);
 }

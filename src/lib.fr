@@ -14,12 +14,13 @@
 //!    bias, alpha-cutout & two-sided foliage shading, high-contrast warm sunlight + cool hemisphere
 //!    fill, up to 32 dynamic point/spot lights with crisp penumbra cones, HDR emissive output, and
 //!    distance + height atmospheric fog.
-//! 3. **Depth-Based SSAO + Selective HDR Bloom + ACES Filmic Tonemapping Pass**: 4-tap downsample
-//!    bright-pass extract into a quarter-resolution `Rgba16Float` target, separable 9-tap Gaussian
-//!    blur X/Y, and full-resolution view-space depth SSAO contact/crevice darkening composited with
-//!    selective HDR bloom, exposure, ACES filmic tonemapping, and optional sRGB encoding directly
-//!    into the caller's target [`gpu::TextureView`], allowing 2D HUD overlays to composite cleanly
-//!    on top with `LoadOp::Load`.
+//! 3. **Depth-Based SSAO + Selective HDR Bloom + ACES Filmic Tonemapping + FXAA 3.11 Pass**: 4-tap
+//!    downsample bright-pass extract into a quarter-resolution `Rgba16Float` target, separable
+//!    9-tap Gaussian blur X/Y, full-resolution view-space depth SSAO contact/crevice darkening
+//!    composited with selective HDR bloom, exposure, ACES filmic tonemapping, and optional FXAA
+//!    3.11 quality fullscreen anti-aliasing (`Scene3d::fxaa_enabled`, enabled by default) writing
+//!    cleanly into the caller's target [`gpu::TextureView`], allowing crisp 2D HUD overlays to
+//!    composite on top with `LoadOp::Load`.
 //!
 //! # Quick Start
 //!

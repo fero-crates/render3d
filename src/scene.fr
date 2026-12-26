@@ -343,6 +343,10 @@ pub struct Scene3d {
     pub outline_strength: f32,
     /// Post-tonemap color saturation multiplier (default `1.0`; e.g. `1.18` for stylized pop).
     pub saturation: f32,
+    /// Enables NVIDIA FXAA 3.11 quality fullscreen anti-aliasing after ACES tonemapping
+    /// (default `true`), smoothing polygon silhouettes, thin conduits, foliage, and specular
+    /// edges without blurring 2D HUD overlays drawn afterward.
+    pub fxaa_enabled: bool,
     /// Linear HDR background clear color for the 3D viewport.
     pub clear_color: [f32; 3],
     /// Dynamic 3D point and spot lights (up to 32 active per frame).
@@ -378,6 +382,7 @@ impl Scene3d {
             rim_strength: 0.0,
             outline_strength: 0.0,
             saturation: 1.0,
+            fxaa_enabled: true,
             clear_color: [0.04, 0.06, 0.11],
             lights: Vec::new(),
             instances: Vec::new(),
@@ -494,6 +499,7 @@ mod tests {
         assert_eq!(scene.rim_strength, 0.0);
         assert_eq!(scene.outline_strength, 0.0);
         assert!((scene.saturation - 1.0).abs() < 1e-6);
+        assert!(scene.fxaa_enabled);
     }
 
     #[test]

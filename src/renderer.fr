@@ -187,10 +187,13 @@ struct ViewportTargets {
     bloom_a_view: TextureView,
     _bloom_b_tex: Texture,
     bloom_b_view: TextureView,
+    _ldr_tex: Texture,
+    ldr_view: TextureView,
     bright_bg: BindGroup,
     blur_x_bg: BindGroup,
     blur_y_bg: BindGroup,
     tonemap_bg: BindGroup,
+    fxaa_bg: BindGroup,
 }
 
 struct StaticBatch {
@@ -236,6 +239,8 @@ pub struct Render3d {
     bright_pipeline: RenderPipeline,
     blur_pipeline: RenderPipeline,
     tonemap_pipeline: RenderPipeline,
+    tonemap_ldr_pipeline: RenderPipeline,
+    fxaa_pipeline: RenderPipeline,
 
     // Frame & shadow resources
     frame_uniform_buf: Buffer,
@@ -248,7 +253,7 @@ pub struct Render3d {
     mat_sampler: Sampler,
     post_sampler: Sampler,
 
-    // Post-process uniform buffer (4 x 256-byte slots) & dummy texture
+    // Post-process uniform buffer (5 x 256-byte slots: bright, blur X, blur Y, tonemap, fxaa)
     post_uniform_buf: Buffer,
     _dummy_black_tex: Texture,
     dummy_black_view: TextureView,
@@ -868,6 +873,7 @@ impl Render3d {
         })?;
 
         let out_targets = [ColorTargetState::opaque(target_format)];
+        let ldr_targets = [ColorTargetState::opaque(TextureFormat::Rgba8Unorm)];
         let tonemap_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
             label: Some("render3d_tonemap_pipe"),
             layout: Some(&post_pl),
@@ -882,6 +888,42 @@ impl Render3d {
             fragment: Some(FragmentState {
                 module: &post_shader,
                 entry_point: "fs_tonemap",
+                targets: &out_targets,
+            }),
+        })?;
+
+        let tonemap_ldr_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("render3d_tonemap_ldr_pipe"),
+            layout: Some(&post_pl),
+            vertex: VertexState {
+                module: &post_shader,
+                entry_point: "vs_fullscreen",
+                buffers: &[],
+            },
+            primitive: PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: MultisampleState::default(),
+            fragment: Some(FragmentState {
+                module: &post_shader,
+                entry_point: "fs_tonemap",
+                targets: &ldr_targets,
+            }),
+        })?;
+
+        let fxaa_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("render3d_fxaa_pipe"),
+            layout: Some(&post_pl),
+            vertex: VertexState {
+                module: &post_shader,
+                entry_point: "vs_fullscreen",
+                buffers: &[],
+            },
+            primitive: PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: MultisampleState::default(),
+            fragment: Some(FragmentState {
+                module: &post_shader,
+                entry_point: "fs_fxaa",
                 targets: &out_targets,
             }),
         })?;
@@ -981,7 +1023,7 @@ impl Render3d {
 
         let post_uniform_buf = device.create_buffer(&BufferDescriptor {
             label: Some("render3d_post_uniform"),
-            size: POST_UNIFORM_STRIDE * 4,
+            size: POST_UNIFORM_STRIDE * 5,
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })?;
@@ -1041,6 +1083,8 @@ impl Render3d {
             bright_pipeline,
             blur_pipeline,
             tonemap_pipeline,
+            tonemap_ldr_pipeline,
+            fxaa_pipeline,
             frame_uniform_buf,
             shadow_frame_bg,
             pbr_frame_bg,
@@ -1647,7 +1691,8 @@ impl Render3d {
             }
         }
 
-        // 4. Upload all 4 post-process uniform slots (bright extract, blur X, blur Y, tonemap)
+        // 4. Upload all 5 post-process uniform slots (bright extract, blur X, blur Y, tonemap,
+        //    FXAA)
         let (bloom_w, bloom_h) = {
             let vp = self.viewport.as_ref().unwrap();
             (vp.bloom_w, vp.bloom_h)
@@ -1657,6 +1702,7 @@ impl Render3d {
         let inv_bloom_x = 1.0 / (bloom_w as f32);
         let inv_bloom_y = 1.0 / (bloom_h as f32);
         let encode_srgb = if self.encode_srgb { 1.0 } else { 0.0 };
+        let tonemap_encode_mode = if scene.fxaa_enabled { 2.0 } else { encode_srgb };
         let ao_strength = scene.ao_strength.clamp(0.0, 1.0);
         let inv_proj_cols = scene.camera.proj_matrix(aspect).inverse().to_cols_array();
         let identity_cols = Mat4::IDENTITY.to_cols_array();
@@ -1693,7 +1739,7 @@ impl Render3d {
             ],
             tone_params: [
                 scene.exposure.max(0.01),
-                encode_srgb,
+                tonemap_encode_mode,
                 scene.saturation.clamp(0.0, 2.0),
                 ao_strength,
             ],
@@ -1704,6 +1750,12 @@ impl Render3d {
                 scene.outline_strength.clamp(0.0, 1.0),
             ],
             inv_proj: inv_proj_cols,
+        };
+        let post_fxaa = PostUniform {
+            texel_dir: [inv_hdr_x, inv_hdr_y, 0.0, 0.0],
+            tone_params: [1.0, encode_srgb, 0.0, 0.0],
+            ao_params: [width as f32, height as f32, 0.0, 0.0],
+            inv_proj: identity_cols,
         };
         queue.write_buffer(&self.post_uniform_buf, 0, struct_as_bytes(&post_bright))?;
         queue.write_buffer(
@@ -1720,6 +1772,11 @@ impl Render3d {
             &self.post_uniform_buf,
             POST_UNIFORM_STRIDE * 3,
             struct_as_bytes(&post_tonemap),
+        )?;
+        queue.write_buffer(
+            &self.post_uniform_buf,
+            POST_UNIFORM_STRIDE * 4,
+            struct_as_bytes(&post_fxaa),
         )?;
 
         // -------------------------------------------------------------------
@@ -1964,9 +2021,46 @@ impl Render3d {
         }
 
         // -------------------------------------------------------------------
-        // PASS 6: ACES Filmic Tonemap + sRGB Composite -> Caller Output Target
+        // PASS 6 & 7: ACES Filmic Tonemap (+ optional FXAA 3.11) -> Caller Output Target
         // -------------------------------------------------------------------
-        {
+        if scene.fxaa_enabled {
+            {
+                let atts = [RenderPassColorAttachment {
+                    view: &vp.ldr_view,
+                    resolve_target: None,
+                    load_op: LoadOp::Clear(Color::BLACK),
+                    store_op: StoreOp::Store,
+                }];
+                let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
+                    label: Some("render3d_tonemap_ldr_pass"),
+                    color_attachments: &atts,
+                    depth_stencil_attachment: None,
+                });
+                pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
+                pass.set_scissor_rect(0, 0, width, height);
+                pass.set_pipeline(&self.tonemap_ldr_pipeline);
+                pass.set_bind_group(0, &vp.tonemap_bg);
+                pass.draw(3, 1, 0, 0);
+            }
+            {
+                let atts = [RenderPassColorAttachment {
+                    view: out_view,
+                    resolve_target: None,
+                    load_op: LoadOp::Clear(Color::BLACK),
+                    store_op: StoreOp::Store,
+                }];
+                let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
+                    label: Some("render3d_fxaa_pass"),
+                    color_attachments: &atts,
+                    depth_stencil_attachment: None,
+                });
+                pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
+                pass.set_scissor_rect(0, 0, width, height);
+                pass.set_pipeline(&self.fxaa_pipeline);
+                pass.set_bind_group(0, &vp.fxaa_bg);
+                pass.draw(3, 1, 0, 0);
+            }
+        } else {
             let atts = [RenderPassColorAttachment {
                 view: out_view,
                 resolve_target: None,
@@ -2085,6 +2179,17 @@ impl Render3d {
         })?;
         let bloom_b_view = bloom_b_tex.create_view(&TextureViewDescriptor::default())?;
 
+        let ldr_tex = device.create_texture(&TextureDescriptor {
+            label: Some("render3d_ldr_fxaa_src"),
+            size: Extent3d::d2(width, height),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+        })?;
+        let ldr_view = ldr_tex.create_view(&TextureViewDescriptor::default())?;
+
         let bright_bg = make_post_bind_group(
             device,
             &self.post_bgl,
@@ -2137,6 +2242,19 @@ impl Render3d {
             },
             "render3d_tonemap_bg",
         )?;
+        let fxaa_bg = make_post_bind_group(
+            device,
+            &self.post_bgl,
+            &self.post_uniform_buf,
+            POST_UNIFORM_STRIDE * 4,
+            PostBindViews {
+                src: &ldr_view,
+                aux: &self.dummy_black_view,
+                depth: &self.dummy_black_view,
+                sampler: &self.post_sampler,
+            },
+            "render3d_fxaa_bg",
+        )?;
 
         self.viewport = Some(ViewportTargets {
             width,
@@ -2151,10 +2269,13 @@ impl Render3d {
             bloom_a_view,
             _bloom_b_tex: bloom_b_tex,
             bloom_b_view,
+            _ldr_tex: ldr_tex,
+            ldr_view,
             bright_bg,
             blur_x_bg,
             blur_y_bg,
             tonemap_bg,
+            fxaa_bg,
         });
         Ok(())
     }
