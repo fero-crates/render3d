@@ -286,6 +286,29 @@ impl Render3d {
     /// Creates a new [`Render3d`] targeting `target_format` (e.g., `TextureFormat::Rgba8Unorm`,
     /// `TextureFormat::Bgra8Unorm`, or their sRGB variants) with the default
     /// [`SHADOW_MAP_SIZE`] (`4096`) shadow map resolution.
+    ///
+    /// # Examples
+    ///
+    /// ```fero,no_run
+    /// use gpu::{Backends, DeviceDescriptor, Instance, RequestAdapterOptions, TextureFormat};
+    /// use render3d::{Render3d, Render3dConfig};
+    ///
+    /// let instance = Instance::new(Backends::PRIMARY);
+    /// let adapter = instance
+    ///     .request_adapter(&RequestAdapterOptions::default())
+    ///     .unwrap();
+    /// let (device, queue) = adapter
+    ///     .request_device(&DeviceDescriptor::default())
+    ///     .unwrap();
+    ///
+    /// let _default_renderer = Render3d::new(&device, &queue, TextureFormat::Rgba8Unorm).unwrap();
+    /// let _lite_renderer = Render3d::with_config(
+    ///     &device,
+    ///     &queue,
+    ///     Render3dConfig::new(TextureFormat::Rgba8Unorm).with_shadow_map_size(1024),
+    /// )
+    /// .unwrap();
+    /// ```
     pub fn new(
         device: &Device,
         queue: &Queue,
@@ -1537,7 +1560,7 @@ impl Render3d {
             return Ok(());
         }
 
-        self.ensure_viewport_targets(device, width, height)?;
+        let (bloom_w, bloom_h) = self.ensure_viewport_targets(device, width, height)?;
 
         // 1. Upload FrameUniform (camera, sun/shadow matrix, ambient, fog, up to 32 lights)
         let aspect = (width as f32) / (height as f32).max(1.0);
@@ -1629,11 +1652,17 @@ impl Render3d {
         //    shadow)
         let mut sorted_indices: Vec<usize> = Vec::with_capacity(scene.instances.len());
         for (idx, inst) in scene.instances.iter().enumerate() {
-            if (inst.mesh.0 as usize) < self.meshes.len()
-                && (inst.material.0 as usize) < self.materials.len()
-            {
-                sorted_indices.push(idx);
+            if (inst.mesh.0 as usize) >= self.meshes.len() {
+                return Err(GpuError::Validation(
+                    "Scene3d instance referenced an invalid MeshHandle".to_string(),
+                ));
             }
+            if (inst.material.0 as usize) >= self.materials.len() {
+                return Err(GpuError::Validation(
+                    "Scene3d instance referenced an invalid MaterialHandle".to_string(),
+                ));
+            }
+            sorted_indices.push(idx);
         }
         sorted_indices.sort_by_key(|&i| {
             let inst = &scene.instances[i];
@@ -1687,11 +1716,17 @@ impl Render3d {
         // 3. Upload skinned draw uniforms
         let mut valid_skinned: Vec<usize> = Vec::with_capacity(scene.skinned.len());
         for (idx, sk) in scene.skinned.iter().enumerate() {
-            if (sk.mesh.0 as usize) < self.skinned_meshes.len()
-                && (sk.material.0 as usize) < self.materials.len()
-            {
-                valid_skinned.push(idx);
+            if (sk.mesh.0 as usize) >= self.skinned_meshes.len() {
+                return Err(GpuError::Validation(
+                    "Scene3d skinned draw referenced an invalid SkinnedMeshHandle".to_string(),
+                ));
             }
+            if (sk.material.0 as usize) >= self.materials.len() {
+                return Err(GpuError::Validation(
+                    "Scene3d skinned draw referenced an invalid MaterialHandle".to_string(),
+                ));
+            }
+            valid_skinned.push(idx);
         }
         if !valid_skinned.is_empty() {
             self.ensure_skinned_capacity(device, valid_skinned.len())?;
@@ -1719,10 +1754,6 @@ impl Render3d {
 
         // 4. Upload all 5 post-process uniform slots (bright extract, blur X, blur Y, tonemap,
         //    FXAA)
-        let (bloom_w, bloom_h) = {
-            let vp = self.viewport.as_ref().unwrap();
-            (vp.bloom_w, vp.bloom_h)
-        };
         let inv_hdr_x = 1.0 / (width as f32);
         let inv_hdr_y = 1.0 / (height as f32);
         let inv_bloom_x = 1.0 / (bloom_w as f32);
@@ -1899,7 +1930,11 @@ impl Render3d {
         // -------------------------------------------------------------------
         // PASS 2: Main HDR PBR Forward Pass (Rgba16Float + Depth32Float)
         // -------------------------------------------------------------------
-        let vp = self.viewport.as_ref().unwrap();
+        let Some(ref vp) = self.viewport else {
+            return Err(GpuError::Validation(
+                "viewport targets were not initialized".to_string(),
+            ));
+        };
         {
             let clear = Color::new(
                 scene.clear_color[0] as f64,
@@ -2151,10 +2186,10 @@ impl Render3d {
         device: &Device,
         width: u32,
         height: u32,
-    ) -> GpuResult<()> {
+    ) -> GpuResult<(u32, u32)> {
         if let Some(ref vp) = self.viewport {
             if vp.width == width && vp.height == height {
-                return Ok(());
+                return Ok((vp.bloom_w, vp.bloom_h));
             }
         }
 
@@ -2303,7 +2338,7 @@ impl Render3d {
             tonemap_bg,
             fxaa_bg,
         });
-        Ok(())
+        Ok((bloom_w, bloom_h))
     }
 }
 

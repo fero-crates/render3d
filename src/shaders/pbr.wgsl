@@ -250,24 +250,38 @@ fn vs_skinned(in: SkinnedVertexIn) -> VertexOut {
         + (skin.bones[j2] * p_bind) * w.z
         + (skin.bones[j3] * p_bind) * w.w;
 
-    let n_bind = vec4<f32>(in.normal, 0.0);
-    let n_skin = (skin.bones[j0] * n_bind).xyz * w.x
-        + (skin.bones[j1] * n_bind).xyz * w.y
-        + (skin.bones[j2] * n_bind).xyz * w.z
-        + (skin.bones[j3] * n_bind).xyz * w.w;
+    // Cofactor of combined (skin.model * blended_skin) upper-left 3x3 preserves normal
+    // orthogonality under non-uniform scale and mirrored bone/root transforms.
+    let ex = vec4<f32>(1.0, 0.0, 0.0, 0.0);
+    let ey = vec4<f32>(0.0, 1.0, 0.0, 0.0);
+    let ez = vec4<f32>(0.0, 0.0, 1.0, 0.0);
+    let s_c0 = (skin.bones[j0] * ex).xyz * w.x
+        + (skin.bones[j1] * ex).xyz * w.y
+        + (skin.bones[j2] * ex).xyz * w.z
+        + (skin.bones[j3] * ex).xyz * w.w;
+    let s_c1 = (skin.bones[j0] * ey).xyz * w.x
+        + (skin.bones[j1] * ey).xyz * w.y
+        + (skin.bones[j2] * ey).xyz * w.z
+        + (skin.bones[j3] * ey).xyz * w.w;
+    let s_c2 = (skin.bones[j0] * ez).xyz * w.x
+        + (skin.bones[j1] * ez).xyz * w.y
+        + (skin.bones[j2] * ez).xyz * w.z
+        + (skin.bones[j3] * ez).xyz * w.w;
 
-    let t_bind = vec4<f32>(in.tangent.xyz, 0.0);
-    let t_skin = (skin.bones[j0] * t_bind).xyz * w.x
-        + (skin.bones[j1] * t_bind).xyz * w.y
-        + (skin.bones[j2] * t_bind).xyz * w.z
-        + (skin.bones[j3] * t_bind).xyz * w.w;
+    let c0 = (skin.model * vec4<f32>(s_c0, 0.0)).xyz;
+    let c1 = (skin.model * vec4<f32>(s_c1, 0.0)).xyz;
+    let c2 = (skin.model * vec4<f32>(s_c2, 0.0)).xyz;
+    let n_c0 = cross(c1, c2);
+    let n_c1 = cross(c2, c0);
+    let n_c2 = cross(c0, c1);
+    let det_sign = select(-1.0, 1.0, dot(c0, n_c0) >= 0.0);
 
     let world_pos = skin.model * vec4<f32>(p_skin.xyz, 1.0);
     let world_n = safe_normalize(
-        (skin.model * vec4<f32>(n_skin, 0.0)).xyz,
+        (n_c0 * in.normal.x + n_c1 * in.normal.y + n_c2 * in.normal.z) * det_sign,
         vec3<f32>(0.0, 1.0, 0.0),
     );
-    let world_t_raw = (skin.model * vec4<f32>(t_skin, 0.0)).xyz;
+    let world_t_raw = c0 * in.tangent.x + c1 * in.tangent.y + c2 * in.tangent.z;
     let world_t = safe_normalize(
         world_t_raw - world_n * dot(world_n, world_t_raw),
         vec3<f32>(1.0, 0.0, 0.0),
@@ -277,7 +291,7 @@ fn vs_skinned(in: SkinnedVertexIn) -> VertexOut {
     out.clip_pos = frame.view_proj * world_pos;
     out.world_pos = world_pos.xyz;
     out.world_normal = world_n;
-    out.world_tangent = vec4<f32>(world_t, in.tangent.w);
+    out.world_tangent = vec4<f32>(world_t, in.tangent.w * det_sign);
     out.uv = in.uv;
     out.color = in.color * skin.tint;
     out.inst_emissive = skin.emissive;

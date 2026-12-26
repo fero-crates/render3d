@@ -1,5 +1,5 @@
 //! Reusable AAA top-down & 3/4 PBR 3D renderer built on Fero's native `gpu`, `gltf`, `anim3d`,
-//! `math`, and `image` crates.
+//! and `math` crates.
 //!
 //! # Architecture
 //!
@@ -27,8 +27,9 @@
 //! ```fero,no_run
 //! use anim3d::{Camera3d, box_mesh};
 //! use gpu::{
-//!     Backends, CommandEncoderDescriptor, DeviceDescriptor, Instance, RequestAdapterOptions,
-//!     TextureFormat,
+//!     Backends, CommandEncoderDescriptor, DeviceDescriptor, Extent3d, Instance,
+//!     RequestAdapterOptions, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
+//!     TextureViewDescriptor,
 //! };
 //! use math::{Mat4, Vec3};
 //! use render3d::{Instance3d, Material3d, Render3d, Scene3d};
@@ -48,9 +49,28 @@
 //!     .unwrap();
 //!
 //! let mut scene = Scene3d::new(Camera3d::tactical_perspective(Vec3::ZERO, 16.0));
-//! scene
-//!     .instances
-//!     .push(Instance3d::new(mesh, mat, Mat4::IDENTITY));
+//! scene.add_instance(Instance3d::new(mesh, mat, Mat4::IDENTITY));
+//!
+//! let out_tex = device
+//!     .create_texture(&TextureDescriptor {
+//!         label: Some("out"),
+//!         size: Extent3d::d2(800, 450),
+//!         mip_level_count: 1,
+//!         sample_count: 1,
+//!         dimension: TextureDimension::D2,
+//!         format: TextureFormat::Rgba8Unorm,
+//!         usage: TextureUsages::RENDER_ATTACHMENT,
+//!     })
+//!     .unwrap();
+//! let out_view = out_tex
+//!     .create_view(&TextureViewDescriptor::default())
+//!     .unwrap();
+//!
+//! let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor::default());
+//! renderer
+//!     .render(&device, &queue, &mut encoder, &out_view, 800, 450, &scene)
+//!     .unwrap();
+//! queue.submit(vec![encoder.finish()]).unwrap();
 //! ```
 
 #![deny(missing_docs)]

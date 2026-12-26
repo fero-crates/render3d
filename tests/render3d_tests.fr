@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use anim3d::{
     Camera3d, Joint, MeshData, Skeleton, SkinnedMeshData, SkinnedVertex3d, bevel_box, box_mesh,
     capsule, cylinder, octagonal_turret_base, plane_grid, uv_sphere,
@@ -566,17 +564,11 @@ fn gpu_render3d_scifi_scene_shadows_bloom_and_gltf() {
     let pixels = readback.read_blocking(&device, 0, byte_len).unwrap();
     assert_eq!(pixels.len(), (width * height * 4) as usize);
 
-    // 8. Save preview PNG artifact
-    let out_path = Path::new(
-        r"C:\Users\scott\.gemini\antigravity-cli\brain\a726fea4-e8a3-4676-a29d-44bf72785285\scratch\render3d_test.png",
-    );
-    if let Some(parent) = out_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
+    // 8. Verify RGBA8 output encodes cleanly to PNG
     let img = Image::from_raw(width, height, ColorType::Rgba8, pixels.clone()).unwrap();
     let png_bytes = img.encode(ImageFormat::Png).unwrap();
-    std::fs::write(out_path, &png_bytes).unwrap();
-    assert!(out_path.exists());
+    assert!(png_bytes.starts_with(&[137, 80, 78, 71]));
+    assert!(png_bytes.len() > 1024);
 
     // 9. Assert rich non-black color variance across the rendered frame
     let pixel_count = (width * height) as usize;
