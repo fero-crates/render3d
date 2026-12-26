@@ -22,7 +22,7 @@ use math::{Mat4, Vec3, Vec4};
 
 use crate::scene::{
     LightKind, LoadedGltf, LoadedGltfPart, LoadedGltfSkinnedPart, Material3d, MaterialHandle,
-    MeshHandle, Scene3d, SkinnedMeshHandle, TextureHandle,
+    MeshHandle, Render3dConfig, Scene3d, SkinnedMeshHandle, TextureHandle,
 };
 
 /// Resolution (width and height in texels) of the directional shadow map.
@@ -37,6 +37,7 @@ pub const MAX_BONES: usize = 64;
 const SKINNED_UNIFORM_STRIDE: u64 = 4352; // 4192 bytes rounded up to 256-byte CBV alignment
 const POST_UNIFORM_STRIDE: u64 = 256;
 
+// Embedded WGSL 1.0 shaders (forward PBR + shadow + Studio IBL, and HBAO/bloom/ACES/FXAA post).
 const PBR_WGSL: &str = include_str("shaders/pbr.wgsl");
 const POST3D_WGSL: &str = include_str("shaders/post3d.wgsl");
 
@@ -217,6 +218,7 @@ pub struct Render3d {
     queue: Queue,
     target_format: TextureFormat,
     encode_srgb: bool,
+    shadow_map_size: u32,
 
     // Bind group layouts
     material_bgl: BindGroupLayout,
@@ -282,12 +284,25 @@ pub struct Render3d {
 
 impl Render3d {
     /// Creates a new [`Render3d`] targeting `target_format` (e.g., `TextureFormat::Rgba8Unorm`,
-    /// `TextureFormat::Bgra8Unorm`, or their sRGB variants).
+    /// `TextureFormat::Bgra8Unorm`, or their sRGB variants) with the default
+    /// [`SHADOW_MAP_SIZE`] (`4096`) shadow map resolution.
     pub fn new(
         device: &Device,
         queue: &Queue,
         target_format: TextureFormat,
     ) -> GpuResult<Render3d> {
+        Render3d::with_config(device, queue, Render3dConfig::new(target_format))
+    }
+
+    /// Creates a new [`Render3d`] with custom [`Render3dConfig`] options (such as a lighter
+    /// `1024` or `2048` directional shadow map for integrated GPUs or browser WebGPU/WebGL2).
+    pub fn with_config(
+        device: &Device,
+        queue: &Queue,
+        config: Render3dConfig,
+    ) -> GpuResult<Render3d> {
+        let target_format = config.target_format;
+        let shadow_map_size = config.effective_shadow_map_size();
         let pbr_shader = device.create_shader_module(&ShaderModuleDescriptor {
             label: Some("render3d_pbr_wgsl"),
             source: ShaderSource::Wgsl(PBR_WGSL),
@@ -931,7 +946,7 @@ impl Render3d {
         // Shadow map texture & comparison sampler
         let shadow_tex = device.create_texture(&TextureDescriptor {
             label: Some("render3d_shadow_map"),
-            size: Extent3d::d2(SHADOW_MAP_SIZE, SHADOW_MAP_SIZE),
+            size: Extent3d::d2(shadow_map_size, shadow_map_size),
             mip_level_count: 1,
             sample_count: 1,
             dimension: TextureDimension::D2,
@@ -1065,6 +1080,7 @@ impl Render3d {
             queue: queue.clone(),
             target_format,
             encode_srgb: !is_srgb_format(target_format),
+            shadow_map_size,
             material_bgl,
             skin_bgl,
             post_bgl,
@@ -1124,6 +1140,12 @@ impl Render3d {
     #[inline]
     pub fn target_format(&self) -> TextureFormat {
         self.target_format
+    }
+
+    /// Returns the directional shadow map resolution (width and height in texels).
+    #[inline]
+    pub fn shadow_map_size(&self) -> u32 {
+        self.shadow_map_size
     }
 
     /// Uploads a rigid `anim3d::MeshData` to GPU vertex and index buffers.
@@ -1525,8 +1547,12 @@ impl Render3d {
             .sun_dir
             .try_normalize()
             .unwrap_or_else(|| Vec3::new(0.45, 0.82, 0.35).normalize());
-        let light_view_proj =
-            compute_shadow_view_proj(scene.camera.target, sun_dir, scene.shadow_radius);
+        let light_view_proj = compute_shadow_view_proj(
+            scene.camera.target,
+            sun_dir,
+            scene.shadow_radius,
+            self.shadow_map_size,
+        );
 
         let mut gpu_lights = [GpuLight::default(); MAX_LIGHTS];
         let light_count = scene.lights.len().min(MAX_LIGHTS);
@@ -1557,7 +1583,7 @@ impl Render3d {
         let frame_u = FrameUniform {
             view_proj: view_proj.to_cols_array(),
             light_view_proj: light_view_proj.to_cols_array(),
-            camera_pos: [eye.x, eye.y, eye.z, 1.0 / (SHADOW_MAP_SIZE as f32)],
+            camera_pos: [eye.x, eye.y, eye.z, 1.0 / (self.shadow_map_size as f32)],
             sun_dir_intensity: [
                 sun_dir.x,
                 sun_dir.y,
@@ -1592,7 +1618,7 @@ impl Render3d {
             toon_params: [
                 scene.toon_strength.clamp(0.0, 1.0),
                 scene.rim_strength.clamp(0.0, 1.0),
-                0.0,
+                scene.studio_ibl_strength.clamp(0.0, 1.0),
                 0.0,
             ],
             lights: gpu_lights,
@@ -1797,12 +1823,12 @@ impl Render3d {
             pass.set_viewport(
                 0.0,
                 0.0,
-                SHADOW_MAP_SIZE as f32,
-                SHADOW_MAP_SIZE as f32,
+                self.shadow_map_size as f32,
+                self.shadow_map_size as f32,
                 0.0,
                 1.0,
             );
-            pass.set_scissor_rect(0, 0, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE);
+            pass.set_scissor_rect(0, 0, self.shadow_map_size, self.shadow_map_size);
 
             let has_static_shadows = batches.iter().any(|b| b.cast_shadow);
             if has_static_shadows {
@@ -2357,7 +2383,12 @@ fn make_post_bind_group(
     })
 }
 
-fn compute_shadow_view_proj(target: Vec3, sun_dir: Vec3, shadow_radius: f32) -> Mat4 {
+fn compute_shadow_view_proj(
+    target: Vec3,
+    sun_dir: Vec3,
+    shadow_radius: f32,
+    shadow_map_size: u32,
+) -> Mat4 {
     let r = shadow_radius.max(1.0);
     let up = if sun_dir.y.abs() > 0.98 {
         Vec3::Z
@@ -2371,7 +2402,7 @@ fn compute_shadow_view_proj(target: Vec3, sun_dir: Vec3, shadow_radius: f32) -> 
 
     // Snap world origin to shadow map texel centers to eliminate shadow edge shimmer when panning.
     let origin_clip = vp.mul_vec4(Vec4::new(0.0, 0.0, 0.0, 1.0));
-    let half_texels = (SHADOW_MAP_SIZE as f32) * 0.5;
+    let half_texels = (shadow_map_size as f32) * 0.5;
     let sx = origin_clip.x * half_texels;
     let sy = origin_clip.y * half_texels;
     let dx = (sx.round() - sx) / half_texels;

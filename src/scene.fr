@@ -1,7 +1,57 @@
 //! Scene description, asset handles, PBR materials, dynamic lights, and draw submissions.
 
 use anim3d::{Aabb, Camera3d};
+use gpu::TextureFormat;
 use math::{Mat4, Vec3};
+
+use crate::renderer::SHADOW_MAP_SIZE;
+
+/// Minimum allowed directional shadow map resolution (width and height in texels).
+const MIN_SHADOW_MAP_SIZE: u32 = 256;
+
+/// Maximum allowed directional shadow map resolution (width and height in texels).
+const MAX_SHADOW_MAP_SIZE: u32 = 8192;
+
+/// Configuration options for creating a [`crate::Render3d`] instance via
+/// [`crate::Render3d::with_config`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Render3dConfig {
+    /// Output surface or render-target pixel format (e.g., `TextureFormat::Rgba8Unorm`,
+    /// `TextureFormat::Bgra8Unorm`, or their sRGB variants).
+    pub target_format: TextureFormat,
+    /// Resolution (width and height in texels) of the directional shadow map.
+    ///
+    /// Defaults to [`crate::SHADOW_MAP_SIZE`] (`4096`). Lower values such as `1024` or `2048`
+    /// reduce VRAM footprint and shadow-pass cost on integrated GPUs and browser WebGPU/WebGL2
+    /// targets. Values are clamped to `[256, 8192]`.
+    pub shadow_map_size: u32,
+}
+
+impl Render3dConfig {
+    /// Creates a default renderer configuration for `target_format` with a
+    /// [`crate::SHADOW_MAP_SIZE`] directional shadow map.
+    #[inline]
+    pub const fn new(target_format: TextureFormat) -> Render3dConfig {
+        Render3dConfig {
+            target_format,
+            shadow_map_size: SHADOW_MAP_SIZE,
+        }
+    }
+
+    /// Sets the directional shadow map resolution in texels (clamped to `[256, 8192]`).
+    #[inline]
+    pub fn with_shadow_map_size(mut self, size: u32) -> Render3dConfig {
+        self.shadow_map_size = size.clamp(MIN_SHADOW_MAP_SIZE, MAX_SHADOW_MAP_SIZE);
+        self
+    }
+
+    /// Returns the effective clamped shadow map resolution in texels.
+    #[inline]
+    pub(crate) fn effective_shadow_map_size(self) -> u32 {
+        self.shadow_map_size
+            .clamp(MIN_SHADOW_MAP_SIZE, MAX_SHADOW_MAP_SIZE)
+    }
+}
 
 /// Opaque handle to a GPU-uploaded rigid 3D mesh (`anim3d::Vertex3d`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -339,6 +389,11 @@ pub struct Scene3d {
     pub toon_strength: f32,
     /// Stylized Fresnel silhouette rim-light boost in `[0.0, 1.0]` (default `0.0`).
     pub rim_strength: f32,
+    /// Procedural HDR Studio IBL reflection blend in `[0.0, 1.0]` (default `0.0` = hemisphere
+    /// ambient reflection; `1.0` = high-contrast multi-softbox studio reflection with warm key
+    /// strip, cool cyan fill strip, golden horizon band, and negative-fill contrast for crisp
+    /// polished metals and glossy surfaces).
+    pub studio_ibl_strength: f32,
     /// Screen-space cel-ink silhouette outline strength in `[0.0, 1.0]` (default `0.0`).
     pub outline_strength: f32,
     /// Post-tonemap color saturation multiplier (default `1.0`; e.g. `1.18` for stylized pop).
@@ -380,6 +435,7 @@ impl Scene3d {
             exposure: 1.05,
             toon_strength: 0.0,
             rim_strength: 0.0,
+            studio_ibl_strength: 0.0,
             outline_strength: 0.0,
             saturation: 1.0,
             fxaa_enabled: true,
@@ -483,9 +539,10 @@ impl LoadedGltf {
 #[cfg(test)]
 mod tests {
     use anim3d::Camera3d;
+    use gpu::TextureFormat;
     use math::Vec3;
 
-    use super::{Light3d, LightKind, Material3d, Scene3d};
+    use super::{Light3d, LightKind, Material3d, Render3dConfig, Scene3d};
 
     #[test]
     fn scene_defaults_match_high_contrast_ssao_and_selective_bloom() {
@@ -497,9 +554,34 @@ mod tests {
         assert!(scene.shadow_normal_bias > 0.0 && scene.shadow_normal_bias < 0.05);
         assert_eq!(scene.toon_strength, 0.0);
         assert_eq!(scene.rim_strength, 0.0);
+        assert_eq!(scene.studio_ibl_strength, 0.0);
         assert_eq!(scene.outline_strength, 0.0);
         assert!((scene.saturation - 1.0).abs() < 1e-6);
         assert!(scene.fxaa_enabled);
+    }
+
+    #[test]
+    fn render3d_config_clamps_shadow_map_size() {
+        let def = Render3dConfig::new(TextureFormat::Rgba8Unorm);
+        assert_eq!(def.shadow_map_size, 4096);
+        assert_eq!(
+            Render3dConfig::new(TextureFormat::Rgba8Unorm)
+                .with_shadow_map_size(1024)
+                .shadow_map_size,
+            1024
+        );
+        assert_eq!(
+            Render3dConfig::new(TextureFormat::Rgba8Unorm)
+                .with_shadow_map_size(64)
+                .shadow_map_size,
+            256
+        );
+        assert_eq!(
+            Render3dConfig::new(TextureFormat::Rgba8Unorm)
+                .with_shadow_map_size(16384)
+                .shadow_map_size,
+            8192
+        );
     }
 
     #[test]

@@ -13,7 +13,7 @@ use gpu::{
 };
 use image::{ColorType, Image, ImageFormat};
 use math::{Mat4, Quat, Vec3};
-use render3d::{Instance3d, Light3d, Material3d, Render3d, Scene3d, SkinnedDraw3d};
+use render3d::{Instance3d, Light3d, Material3d, Render3d, Render3dConfig, Scene3d, SkinnedDraw3d};
 
 fn try_request_gpu() -> Option<(Device, Queue)> {
     let instance = Instance::new(Backends::PRIMARY);
@@ -1140,5 +1140,94 @@ fn gpu_render3d_fxaa_smooths_edges_and_preserves_srgb_parity() {
         max_srgb_err <= 2,
         "expected exact sRGB parity between Rgba8Unorm and Rgba8UnormSrgb (max_err={})",
         max_srgb_err
+    );
+}
+
+#[test]
+fn gpu_render3d_custom_shadow_size_and_studio_ibl_boost() {
+    let Some((device, queue)) = try_request_gpu() else {
+        return;
+    };
+
+    let width = 160u32;
+    let height = 160u32;
+    let byte_len = (width * height * 4) as u64;
+
+    let cfg = Render3dConfig::new(TextureFormat::Rgba8Unorm).with_shadow_map_size(1024);
+    let mut renderer = Render3d::with_config(&device, &queue, cfg).unwrap();
+    assert_eq!(renderer.shadow_map_size(), 1024);
+
+    let mesh = renderer.upload_mesh(&uv_sphere(1.6, 24, 16)).unwrap();
+    let gold_mat = renderer
+        .upload_material(&Material3d::metal([1.0, 0.76, 0.24], 0.08))
+        .unwrap();
+
+    let cam = Camera3d::tactical_perspective(Vec3::ZERO, 8.0);
+    let mut scene = Scene3d::new(cam);
+    scene.clear_color = [0.02, 0.025, 0.04];
+    scene.fxaa_enabled = false;
+    scene.add_instance(Instance3d::new(mesh, gold_mat, Mat4::IDENTITY));
+
+    let render_luma = |renderer: &mut Render3d, scene: &Scene3d| -> f64 {
+        let tex = device
+            .create_texture(&TextureDescriptor {
+                label: Some("studio_ibl_out"),
+                size: Extent3d::d2(width, height),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+            })
+            .unwrap();
+        let view = tex.create_view(&TextureViewDescriptor::default()).unwrap();
+        let rb = device
+            .create_buffer(&BufferDescriptor {
+                label: Some("studio_ibl_rb"),
+                size: byte_len,
+                usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            })
+            .unwrap();
+        let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+        renderer
+            .render(&device, &queue, &mut enc, &view, width, height, scene)
+            .unwrap();
+        enc.copy_texture_to_buffer(
+            TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+                aspect: TextureAspect::All,
+            },
+            TexelCopyBufferInfo {
+                buffer: &rb,
+                layout: TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(width * 4),
+                    rows_per_image: Some(height),
+                },
+            },
+            Extent3d::d2(width, height),
+        );
+        queue.submit(vec![enc.finish()]).unwrap();
+        let px = rb.read_blocking(&device, 0, byte_len).unwrap();
+        let mut sum = 0.0f64;
+        for c in px.chunks_exact(4) {
+            sum += c[0] as f64 + c[1] as f64 + c[2] as f64;
+        }
+        sum / ((width * height * 3) as f64)
+    };
+
+    scene.studio_ibl_strength = 0.0;
+    let base_luma = render_luma(&mut renderer, &scene);
+    scene.studio_ibl_strength = 1.0;
+    let studio_luma = render_luma(&mut renderer, &scene);
+
+    assert!(
+        studio_luma > base_luma + 3.0,
+        "expected Studio IBL to boost polished gold reflections (base={:.2}, studio={:.2})",
+        base_luma,
+        studio_luma
     );
 }

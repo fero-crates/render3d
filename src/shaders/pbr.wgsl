@@ -24,7 +24,7 @@ struct FrameUniform {
     ground_ambient_fog: vec4<f32>, // xyz = ground ambient RGB, w = fog density
     fog_color_height: vec4<f32>,   // xyz = fog linear RGB, w = fog height falloff
     light_counts: vec4<u32>,       // x = active light count (0..=32)
-    toon_params: vec4<f32>,        // x = toon_strength, y = rim_strength, zw = unused
+    toon_params: vec4<f32>,        // x = toon_strength, y = rim_strength, z = studio_ibl_strength, w = unused
     lights: array<GpuLight, 32>,
 };
 
@@ -320,6 +320,60 @@ fn f_schlick_roughness(cos_theta: f32, f0: vec3<f32>, roughness: f32) -> vec3<f3
     return f0 + (max_f - f0) * x5;
 }
 
+fn sample_studio_ibl(
+    dir: vec3<f32>,
+    roughness: f32,
+    sky_amb: vec3<f32>,
+    gnd_amb: vec3<f32>,
+    sun_dir: vec3<f32>,
+    sun_color: vec3<f32>,
+) -> vec3<f32> {
+    let d = safe_normalize(dir, vec3<f32>(0.0, 1.0, 0.0));
+    let r = clamp(roughness, 0.045, 1.0);
+    let up_t = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);
+
+    // Cyclorama studio base gradient tinted by the scene's sky/ground palette.
+    var env = mix(gnd_amb * 0.65, sky_amb * 1.25, smoothstep(0.25, 1.0, up_t));
+
+    // Crisp golden-champagne horizon reflection band (classic watch & metal studio strip).
+    let horiz_exp = mix(16.0, 3.2, r);
+    let horiz = exp(-abs(d.y + 0.01) * horiz_exp) * mix(1.0, 0.30, r);
+    let horiz_az = 0.60 + 0.40 * cos(d.x * PI - 0.55);
+    env = env + mix(sun_color, vec3<f32>(1.0, 0.72, 0.26), 0.55) * (horiz * horiz_az * 1.15);
+
+    // Softbox 1: Hero overhead warm key strip aligned with the scene's directional sun.
+    let sb1_dot = max(dot(d, sun_dir), 0.0);
+    let sb1 = smoothstep(0.76 - r * 0.28, 0.96 - r * 0.04, sb1_dot);
+    let sb1_halo = pow(sb1_dot, mix(10.0, 2.8, r)) * 0.42;
+    env = env + sun_color * (sb1 * mix(2.8, 0.85, r) + sb1_halo * 1.5);
+
+    // Softbox 2: Opposing cool icy-cyan architectural fill panel.
+    let sb2_dir = safe_normalize(vec3<f32>(-sun_dir.x, 0.46, -sun_dir.z), vec3<f32>(-0.7, 0.5, -0.5));
+    let sb2_dot = max(dot(d, sb2_dir), 0.0);
+    let sb2 = smoothstep(0.74 - r * 0.26, 0.95 - r * 0.04, sb2_dot);
+    let sb2_halo = pow(sb2_dot, mix(8.0, 2.5, r)) * 0.32;
+    env = env + vec3<f32>(0.75, 1.55, 2.65) * (sb2 * mix(1.45, 0.48, r) + sb2_halo * 0.95);
+
+    // Softbox 3: Front-right studio fill strip (catches front bevels & tilted metallic faces).
+    let sb3_dir = safe_normalize(vec3<f32>(0.56, 0.36, 0.74), vec3<f32>(0.5, 0.4, 0.7));
+    let sb3_dot = max(dot(d, sb3_dir), 0.0);
+    let sb3 = smoothstep(0.78 - r * 0.26, 0.96 - r * 0.04, sb3_dot);
+    env = env + vec3<f32>(1.85, 1.78, 1.70) * (sb3 * mix(0.85, 0.32, r));
+
+    // Softbox 4: Razor-sharp overhead jewelry/chrome pinpoint accent.
+    let sp_dir = safe_normalize(vec3<f32>(-0.20, 0.95, 0.22), vec3<f32>(0.0, 1.0, 0.0));
+    let sp = pow(max(dot(d, sp_dir), 0.0), mix(140.0, 12.0, r));
+    env = env + vec3<f32>(4.2, 3.9, 3.6) * (sp * (1.0 - r * 0.72));
+
+    // Subtle negative-fill studio velvet bands preserve high dark-to-bright contrast on metals.
+    let neg_band = smoothstep(0.45, 0.86, abs(d.z))
+        * smoothstep(0.12, 0.54, d.y)
+        * (1.0 - smoothstep(0.68, 0.94, d.y));
+    env = env * (1.0 - neg_band * 0.28);
+
+    return max(env, vec3<f32>(0.0));
+}
+
 fn toon_ramp(x: f32) -> f32 {
     // Crisp 3-band stylized cel ramp (shadow -> midtone -> sunlit highlight) with anti-aliased steps.
     let s1 = smoothstep(0.14, 0.22, x);
@@ -567,8 +621,21 @@ fn fs_pbr(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) 
     let sun_glint = pow(max(dot(refl, sun_dir), 0.0), mix(36.0, 4.0, roughness))
         * (0.15 + 0.85 * shadow)
         * sun_factor;
-    let env_spec = mix(gnd_amb * 0.75, sky_amb * 1.45, refl_t)
+    let base_env_spec = mix(gnd_amb * 0.75, sky_amb * 1.45, refl_t)
         + frame.sun_color_bias.xyz * (0.34 * sun_glint);
+    let studio_ibl = frame.toon_params.z;
+    var env_spec = base_env_spec;
+    if studio_ibl > 0.001 {
+        let studio_spec = sample_studio_ibl(
+            refl,
+            roughness,
+            sky_amb,
+            gnd_amb,
+            sun_dir,
+            frame.sun_color_bias.xyz,
+        );
+        env_spec = mix(base_env_spec, studio_spec, studio_ibl);
+    }
     let amb_spec = env_spec * f_amb * mix(1.0, 0.22, roughness * roughness) * baked_ao;
 
     // Subtle crisp bevel Fresnel rim + optional stylized cartoon silhouette rim boost.

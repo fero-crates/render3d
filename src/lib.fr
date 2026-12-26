@@ -61,5 +61,6 @@ mod scene;
 pub use renderer::{MAX_BONES, MAX_LIGHTS, Render3d, SHADOW_MAP_SIZE};
 pub use scene::{
     Instance3d, Light3d, LightKind, LoadedGltf, LoadedGltfPart, LoadedGltfSkinnedPart, Material3d,
-    MaterialHandle, MeshHandle, Scene3d, SkinnedDraw3d, SkinnedMeshHandle, TextureHandle,
+    MaterialHandle, MeshHandle, Render3dConfig, Scene3d, SkinnedDraw3d, SkinnedMeshHandle,
+    TextureHandle,
 };

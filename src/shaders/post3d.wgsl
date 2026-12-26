@@ -44,11 +44,11 @@ fn vs_fullscreen(@builtin(vertex_index) vid: u32) -> PostOut {
 @fragment
 fn fs_bright_extract(in: PostOut) -> @location(0) vec4<f32> {
     // 4-tap box downsample from full-res HDR to quarter-res bloom buffer.
-    let step = post.texel_dir.xy;
-    let c0 = textureSample(src_tex, lin_sampler, in.uv + vec2<f32>(-step.x, -step.y)).rgb;
-    let c1 = textureSample(src_tex, lin_sampler, in.uv + vec2<f32>( step.x, -step.y)).rgb;
-    let c2 = textureSample(src_tex, lin_sampler, in.uv + vec2<f32>(-step.x,  step.y)).rgb;
-    let c3 = textureSample(src_tex, lin_sampler, in.uv + vec2<f32>( step.x,  step.y)).rgb;
+    let px_step = post.texel_dir.xy;
+    let c0 = textureSample(src_tex, lin_sampler, in.uv + vec2<f32>(-px_step.x, -px_step.y)).rgb;
+    let c1 = textureSample(src_tex, lin_sampler, in.uv + vec2<f32>( px_step.x, -px_step.y)).rgb;
+    let c2 = textureSample(src_tex, lin_sampler, in.uv + vec2<f32>(-px_step.x,  px_step.y)).rgb;
+    let c3 = textureSample(src_tex, lin_sampler, in.uv + vec2<f32>( px_step.x,  px_step.y)).rgb;
     let hdr = max((c0 + c1 + c2 + c3) * 0.25, vec3<f32>(0.0));
 
     let threshold = max(post.texel_dir.z, 0.01);
