@@ -38,8 +38,8 @@ const SKINNED_UNIFORM_STRIDE: u64 = 4352; // 4192 bytes rounded up to 256-byte C
 const POST_UNIFORM_STRIDE: u64 = 256;
 
 // Embedded WGSL 1.0 shaders (forward PBR + shadow + Studio IBL, and HBAO/bloom/ACES/FXAA post).
-const PBR_WGSL: &str = include_str("shaders/pbr.wgsl");
-const POST3D_WGSL: &str = include_str("shaders/post3d.wgsl");
+const PBR_WGSL: &str = include_str!("shaders/pbr.wgsl");
+const POST3D_WGSL: &str = include_str!("shaders/post3d.wgsl");
 
 // ---------------------------------------------------------------------------
 // GPU Uniform & Instance Layouts
