@@ -1,6 +1,6 @@
 [package]
 name = "render3d"
-version = "0.2.0"
+version = "0.3.0"
 description = "Reusable AAA top-down & 3/4 PBR & stylized cel-shaded 3D renderer with 4096x4096 rotated-Poisson PCF shadows, depth-based SSAO, screen-space cel-ink outlines, alpha-cutout foliage, hardware instancing, skeletal skinning, selective HDR bloom, ACES tonemapping, and FXAA 3.11 fullscreen anti-aliasing"
 authors = ["Fero Contributors"]
 license = "MIT"
@@ -9,13 +9,13 @@ categories = ["game-development", "graphics"]
 keywords = ["3d", "pbr", "renderer", "shadows", "gltf"]
 
 [dependencies]
-math = "0.2.1"
-gpu = "0.3.11"
-gltf = "0.1.0"
-anim3d = "0.1.0"
+math = "0.2.3"
+gpu = "0.4.0"
+gltf = "0.1.3"
+anim3d = "0.1.2"
 
 [dev-dependencies]
-image = "0.3.0"
+image = "0.3.3"
 
 [doc]
 all-features = true
