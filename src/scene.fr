@@ -571,7 +571,7 @@ pub struct LoadedGltfSkinnedPart {
     pub mesh: SkinnedMeshHandle,
     /// Uploaded PBR material handle.
     pub material: MaterialHandle,
-    /// Node world transform baked from the glTF hierarchy.
+    /// Always the identity: in glTF the joints alone place a skinned mesh, not its node.
     pub node_transform: Mat4,
     /// Index into the source `gltf::GltfDocument::skins` array.
     pub skin_index: usize,

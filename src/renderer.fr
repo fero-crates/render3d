@@ -3,7 +3,7 @@
 //! quarter-res selective bloom, and ACES filmic tonemapping.
 
 use anim3d::{Aabb, MeshData, SkinnedMeshData, SkinnedVertex3d, Vertex3d};
-use gltf::{AlphaMode, GltfDocument, PrimitiveMode};
+use gltf::{AlphaMode, GltfDocument, GltfImage, GltfMaterial, PrimitiveMode};
 use gpu::{
     AddressMode, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout,
     BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingResource, BindingType, Buffer,
@@ -1198,10 +1198,23 @@ impl Render3d {
     }
 
     /// Uploads a skeletal-skinned `anim3d::SkinnedMeshData` to GPU vertex and index buffers.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a vertex is weighted to a joint that is not below [`MAX_BONES`]: split such a
+    /// mesh, or renumber its joints.
     pub fn upload_skinned_mesh(&mut self, mesh: &SkinnedMeshData) -> GpuResult<SkinnedMeshHandle> {
         if mesh.vertices.is_empty() || mesh.indices.is_empty() {
             return Err(GpuError::Validation(
                 "upload_skinned_mesh requires non-empty vertices and indices".to_string(),
+            ));
+        }
+        if let Some(joint) = joint_out_of_range(mesh) {
+            return Err(GpuError::Validation(
+                format!(
+                "upload_skinned_mesh: a vertex uses joint {}, but only {} joints are supported",
+                joint, MAX_BONES
+            ),
             ));
         }
         let vertex_buf = self.device.create_buffer_init(&BufferInitDescriptor {
@@ -1354,6 +1367,14 @@ impl Render3d {
 
     /// Uploads all images, PBR materials, and rigid/skinned mesh primitives from a parsed
     /// `gltf::GltfDocument`, returning a [`LoadedGltf`] ready for scene submission.
+    ///
+    /// Not supported, and drawn without: emissive textures (a material that has one is lit by
+    /// its emissive factor alone) and `AlphaMode::Blend` (drawn opaque).
+    ///
+    /// # Errors
+    ///
+    /// Fails if the GPU refuses a resource, or if a skinned mesh uses more than [`MAX_BONES`]
+    /// joints.
     pub fn upload_gltf_doc(&mut self, doc: &GltfDocument) -> GpuResult<LoadedGltf> {
         // Identify which glTF images are linear data maps (normal / metallic-roughness /
         // occlusion).
@@ -1393,7 +1414,24 @@ impl Render3d {
             loaded.textures.push(handle);
         }
 
+        let mut orm_maps: Vec<(OrmKey, TextureHandle)> = Vec::new();
         for mat in doc.materials.iter() {
+            let orm_key = (
+                mat.metallic_roughness_tex,
+                mat.occlusion_tex,
+                mat.occlusion_strength.to_bits(),
+            );
+            let mr_tex = if let Some((_, known)) = orm_maps.iter().find(|(key, _)| *key == orm_key)
+            {
+                Some(*known)
+            } else if let Some(orm) = combined_orm(doc, mat) {
+                let tex = self.upload_texture_rgba8_linear(orm.width, orm.height, &orm.rgba)?;
+                orm_maps.push((orm_key, tex));
+                Some(tex)
+            } else {
+                mat.metallic_roughness_tex
+                    .and_then(|i| loaded.textures.get(i).copied())
+            };
             let alpha_cutoff = if mat.alpha_mode == AlphaMode::Mask {
                 mat.alpha_cutoff.clamp(0.01, 0.99)
             } else {
@@ -1411,9 +1449,7 @@ impl Render3d {
                     .base_color_tex
                     .and_then(|i| loaded.textures.get(i).copied()),
                 normal_tex: mat.normal_tex.and_then(|i| loaded.textures.get(i).copied()),
-                mr_tex: mat
-                    .metallic_roughness_tex
-                    .and_then(|i| loaded.textures.get(i).copied()),
+                mr_tex,
             };
             loaded.materials.push(self.upload_material(&mat3d)?);
         }
@@ -1486,9 +1522,6 @@ impl Render3d {
                     base_mesh.compute_tangents();
                 }
 
-                let prim_aabb = base_mesh.aabb().transform(node_xf);
-                loaded.aabb.expand_aabb(prim_aabb);
-
                 let mat_handle = match prim
                     .material
                     .and_then(|mi| loaded.materials.get(mi).copied())
@@ -1509,6 +1542,9 @@ impl Render3d {
                 let is_skinned = skin_opt.is_some()
                     && prim.joints.len() == v_count
                     && prim.weights.len() == v_count;
+                // glTF: the joints alone place a skinned mesh, its node does not.
+                let node_xf = if is_skinned { Mat4::IDENTITY } else { node_xf };
+                loaded.aabb.expand_aabb(base_mesh.aabb().transform(node_xf));
 
                 if let (true, Some(skin_index)) = (is_skinned, skin_opt) {
                     let mut sk_mesh = SkinnedMeshData::new();
@@ -1546,6 +1582,12 @@ impl Render3d {
 
     /// Renders `scene` through the full shadow -> HDR PBR -> bloom -> ACES tonemap pipeline into
     /// `out_view` of size `(width, height)`.
+    ///
+    /// Submit `enc` before the next call. The renderer has one set of camera, instance, and bone
+    /// buffers, and the commands read them when they run: of two calls in one submit, both draw
+    /// with the data of the last. For several views in one submit use one `Render3d` for each.
+    // The device, the queue, and the encoder belong to the caller, as in the other GPU crates.
+    #[allow(too_many_arguments)]
     pub fn render(
         &mut self,
         device: &Device,
@@ -2446,6 +2488,72 @@ fn compute_shadow_view_proj(
     Mat4::from_translation(Vec3::new(dx, dy, 0.0)) * vp
 }
 
+/// First joint that a vertex is weighted to and the shader has no matrix for.
+fn joint_out_of_range(mesh: &SkinnedMeshData) -> Option<u16> {
+    mesh.vertices.iter().find_map(|v| {
+        (0..4)
+            .find(|&i| v.weights[i] != 0.0 && v.joints[i] as usize >= MAX_BONES)
+            .map(|i| v.joints[i])
+    })
+}
+
+/// What a combined occlusion-roughness-metallic image depends on: its two source images and the
+/// bits of the occlusion strength.
+type OrmKey = (Option<usize>, Option<usize>, u32);
+
+struct OrmImage {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+/// Builds the image the shader reads (R = occlusion, G = roughness, B = metallic) for a glTF
+/// material, or `None` if its metallic-roughness image (or none at all) serves as it is.
+///
+/// glTF leaves the red channel of a metallic-roughness image undefined, and occlusion can be an
+/// image of its own with a strength.
+fn combined_orm(doc: &GltfDocument, mat: &GltfMaterial) -> Option<OrmImage> {
+    let image = |index: Option<usize>| {
+        let img: &GltfImage = doc.images.get(index?)?;
+        let size = img.width as usize * img.height as usize * 4;
+        (size > 0 && img.rgba.len() == size).then_some(img)
+    };
+    let mr = image(mat.metallic_roughness_tex);
+    let occlusion = image(mat.occlusion_tex);
+    let strength = mat.occlusion_strength.clamp(0.0, 1.0);
+    let same = mat.metallic_roughness_tex == mat.occlusion_tex;
+    if same && strength == 1.0 {
+        return None;
+    }
+    let base = mr.or(occlusion)?;
+    if occlusion.is_none() && base.rgba.chunks_exact(4).all(|px| px[0] == 255) {
+        return None;
+    }
+
+    let (w, h) = (base.width as usize, base.height as usize);
+    let mut rgba = Vec::with_capacity(w * h * 4);
+    for y in 0..h {
+        for x in 0..w {
+            let ao = occlusion.map_or(255, |o| {
+                // The nearest texel, if the two images differ in size.
+                let (ow, oh) = (o.width as usize, o.height as usize);
+                let texel = (y * oh / h) * ow + x * ow / w;
+                let ao = o.rgba[texel * 4] as f32;
+                (255.0 + strength * (ao - 255.0)).round() as u8
+            });
+            let at = (y * w + x) * 4;
+            let (roughness, metallic) =
+                mr.map_or((255, 255), |img| (img.rgba[at + 1], img.rgba[at + 2]));
+            rgba.extend_from_slice(&[ao, roughness, metallic, 255]);
+        }
+    }
+    Some(OrmImage {
+        width: base.width,
+        height: base.height,
+        rgba,
+    })
+}
+
 fn triangulate_primitive_indices(prim: &gltf::GltfPrimitive) -> Vec<u32> {
     let raw: Vec<u32> = if !prim.indices.is_empty() {
         prim.indices.clone()
@@ -2489,5 +2597,82 @@ fn triangulate_primitive_indices(prim: &gltf::GltfPrimitive) -> Vec<u32> {
             out
         }
         _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use anim3d::{SkinnedMeshData, SkinnedVertex3d, Vertex3d};
+    use gltf::{GltfDocument, GltfImage, GltfMaterial};
+
+    use super::{combined_orm, joint_out_of_range};
+
+    fn image(width: u32, height: u32, pixels: &[[u8; 4]]) -> GltfImage {
+        GltfImage {
+            name: None,
+            width,
+            height,
+            rgba: pixels.concat(),
+        }
+    }
+
+    #[test]
+    fn occlusion_comes_from_the_occlusion_texture() {
+        let doc = GltfDocument {
+            images: vec![
+                image(2, 1, &[[0, 100, 200, 255], [7, 50, 60, 255]]),
+                image(1, 1, &[[55, 1, 2, 255]]),
+                image(1, 1, &[[255, 10, 20, 255]]),
+            ],
+            ..GltfDocument::default()
+        };
+        let orm = |mr: Option<usize>, occlusion: Option<usize>, strength: f32| {
+            let mat = GltfMaterial {
+                metallic_roughness_tex: mr,
+                occlusion_tex: occlusion,
+                occlusion_strength: strength,
+                ..GltfMaterial::default()
+            };
+            combined_orm(&doc, &mat).map(|o| o.rgba)
+        };
+
+        // Red of a metallic-roughness image alone means nothing.
+        let white = vec![255, 100, 200, 255, 255, 50, 60, 255];
+        assert_eq!(orm(Some(0), None, 1.0), Some(white));
+        // A separate image, stretched over the other one, with half strength.
+        let half = vec![155, 100, 200, 255, 155, 50, 60, 255];
+        assert_eq!(orm(Some(0), Some(1), 0.5), Some(half));
+        // Occlusion alone.
+        assert_eq!(orm(None, Some(1), 1.0), Some(vec![55, 255, 255, 255]));
+        // Nothing to do.
+        assert_eq!(orm(Some(0), Some(0), 1.0), None);
+        assert_eq!(orm(Some(2), None, 1.0), None);
+        assert_eq!(orm(None, None, 1.0), None);
+        assert_eq!(orm(Some(9), Some(9), 0.5), None);
+    }
+
+    #[test]
+    fn joints_past_the_limit_are_found() {
+        let vertex = Vertex3d {
+            pos: [0.0; 3],
+            normal: [0.0, 1.0, 0.0],
+            tangent: [1.0, 0.0, 0.0, 1.0],
+            uv: [0.0; 2],
+            color: [1.0; 4],
+        };
+        let mut mesh = SkinnedMeshData::new();
+        // A joint without weight does not count.
+        mesh.vertices.push(SkinnedVertex3d::from_vertex(
+            vertex,
+            [63, 200, 0, 0],
+            [1.0, 0.0, 0.0, 0.0],
+        ));
+        assert_eq!(joint_out_of_range(&mesh), None);
+        mesh.vertices.push(SkinnedVertex3d::from_vertex(
+            vertex,
+            [1, 64, 0, 0],
+            [0.5, 0.5, 0.0, 0.0],
+        ));
+        assert_eq!(joint_out_of_range(&mesh), Some(64));
     }
 }
