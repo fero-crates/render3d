@@ -54,7 +54,8 @@ jobs:
         run: fero test --check -D warnings
 
       # One test at a time: with several devices compiling shaders at once, WARP (the software
-      # device of the runners) crashes now and then inside its own shader compiler.
+      # device of the runners) crashes now and then inside its own shader compiler. That is a bug of
+      # the WARP of Windows 10.0.26100, which Microsoft.Direct3D.WARP 1.0.23 (NuGet) does not have.
       - name: Run tests (Windows DX12 WARP)
         if: runner.os == 'Windows'
         env:
