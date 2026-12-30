@@ -1,6 +1,6 @@
 [package]
 name = "render3d"
-version = "0.3.0"
+version = "0.3.1"
 description = "Reusable AAA top-down & 3/4 PBR & stylized cel-shaded 3D renderer with 4096x4096 rotated-Poisson PCF shadows, depth-based SSAO, screen-space cel-ink outlines, alpha-cutout foliage, hardware instancing, skeletal skinning, selective HDR bloom, ACES tonemapping, and FXAA 3.11 fullscreen anti-aliasing"
 authors = ["Fero Contributors"]
 license = "MIT"
